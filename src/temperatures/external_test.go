@@ -235,3 +235,86 @@ func TestExternalProfileCompatibilityAndSettings(t *testing.T) {
 		t.Fatalf("configuration update altered other profile data: %+v", reloaded)
 	}
 }
+
+func TestOneWorkerAcrossDifferentTimeoutsAndStaleReading(t *testing.T) {
+	original := externalKey{"fixture", 100 * time.Millisecond}
+	changed := externalKey{"fixture", 200 * time.Millisecond}
+	var calls atomic.Int32
+	first := make(chan struct{})
+	unblock := make(chan struct{})
+	s := externalSampler{
+		sensors: make(map[externalKey]*externalSensor),
+		run: func(context.Context, string) (float32, string) {
+			if calls.Add(1) == 1 {
+				close(first)
+				<-unblock
+			}
+			return 42, ""
+		},
+	}
+	defer func() {
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+	}()
+	s.poll(original)
+	<-first
+	if got := s.poll(changed); !got.FailSafe || got.State != "pending" {
+		t.Fatalf("new timeout should stay in emergency while the old worker is active: %+v", got)
+	}
+	s.mu.Lock()
+	running := s.sensors[changed].running
+	s.mu.Unlock()
+	if running {
+		t.Fatal("the timeout change started a second worker for the same path")
+	}
+	close(unblock)
+	awaitExternal(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.runningPaths[original.path]
+	})
+	s.poll(changed)
+	awaitExternal(t, func() bool { return s.status(changed).State == "ok" })
+	s.mu.Lock()
+	s.sensors[changed].lastAccess = time.Now().Add(-2 * externalReuseWindow)
+	s.mu.Unlock()
+	if got := s.poll(changed); !got.FailSafe || got.State != "pending" || *got.LastValidCelsius != 42 {
+		t.Fatalf("a stale reading should remain visible without controlling the fan: %+v", got)
+	}
+}
+
+func TestStartupAndInvalidCurveStayInEmergency(t *testing.T) {
+	validValue := float32(41)
+	healthy := ExternalReading{State: "ok", LastValidCelsius: &validValue}
+	profile := TemperatureProfileData{
+		Sensor: SensorTypeExternalExecutable, EmergencyPWM: 35,
+		Points:   map[uint8][]Point{1: {{X: 0, Y: 40}}},
+		Profiles: []TemperatureProfile{{Min: 0, Max: 40, Fans: 30}, {Min: 40, Max: 80, Fans: 110}},
+	}
+	if got := profile.ExternalControlReading(healthy, true, false); got.FailSafe {
+		t.Fatalf("valid constant curve was rejected: %+v", got)
+	}
+	for _, mode := range []struct{ graph, pump bool }{{true, true}, {false, false}} {
+		if got := profile.ExternalControlReading(healthy, mode.graph, mode.pump); !got.FailSafe || got.Failure != "invalid-curve" {
+			t.Fatalf("unusable curve fell through to normal control: %+v", got)
+		}
+	}
+	saved := temperatures
+	t.Cleanup(func() { temperatures = saved })
+	temperatures = &Temperatures{Profiles: map[string]TemperatureProfileData{"External": profile, "Normal": {}}}
+	if duty := StartupPWM("External", 50, 0, false); duty != 35 {
+		t.Fatalf("startup ignored configured emergency PWM: %d", duty)
+	}
+	if duty := StartupPWM("External", 35, 50, false); duty != 50 {
+		t.Fatalf("startup ignored pump minimum: %d", duty)
+	}
+	if duty := StartupPWM("missing", 50, 0, false); duty != 100 {
+		t.Fatalf("missing configured profile used low PWM: %d", duty)
+	}
+	if duty := StartupPWM("External", 50, 0, true); duty != 50 {
+		t.Fatalf("startup interfered with manual mode: %d", duty)
+	}
+}

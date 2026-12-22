@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sstallion/go-hid"
@@ -239,7 +240,10 @@ type Device struct {
 	autoRefreshChan        chan struct{}
 	speedRefreshChan       chan struct{}
 	timer                  *time.Ticker
-	timerSpeed             *time.Ticker
+	speedStop              sync.Once
+	stopping               atomic.Bool
+	speedProfileMu         sync.Mutex
+	resetSpeed             atomic.Bool
 	lcdTimer               *time.Ticker
 	mutex                  sync.Mutex
 	mutexLcd               sync.Mutex
@@ -434,7 +438,7 @@ func Init(vendorId, productId uint16, serial, path string) *common.Device {
 		autoRefreshChan:  make(chan struct{}),
 		speedRefreshChan: make(chan struct{}),
 		timer:            &time.Ticker{},
-		timerSpeed:       &time.Ticker{},
+
 		lcdTimer:         &time.Ticker{},
 		lcdDevices:       make(map[string]*LCD, lcd.GetLcdAmount()),
 		supportedDevices: make([]SupportedDevice, 0),
@@ -645,6 +649,7 @@ func (d *Device) GetRgbProfiles() interface{} {
 
 // Stop will stop all device operations and switch a device back to hardware mode
 func (d *Device) Stop() {
+	d.stopping.Store(true)
 	d.Exit = true
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device...")
 	if d.activeRgb != nil {
@@ -662,11 +667,7 @@ func (d *Device) Stop() {
 			}
 
 			if !config.GetConfig().Manual {
-				d.timerSpeed.Stop()
-				if d.speedRefreshChan != nil {
-					close(d.speedRefreshChan)
-					d.speedRefreshChan = nil
-				}
+				d.speedStop.Do(func() { close(d.speedRefreshChan) })
 			}
 			if d.autoRefreshChan != nil {
 				close(d.autoRefreshChan)
@@ -714,6 +715,7 @@ func (d *Device) Stop() {
 
 // StopDirty will stop device in a dirty way
 func (d *Device) StopDirty() uint8 {
+	d.stopping.Store(true)
 	d.Exit = true
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device (dirty)...")
 	if d.activeRgb != nil {
@@ -731,11 +733,7 @@ func (d *Device) StopDirty() uint8 {
 			}
 
 			if !config.GetConfig().Manual {
-				d.timerSpeed.Stop()
-				if d.speedRefreshChan != nil {
-					close(d.speedRefreshChan)
-					d.speedRefreshChan = nil
-				}
+				d.speedStop.Do(func() { close(d.speedRefreshChan) })
 			}
 			if d.autoRefreshChan != nil {
 				close(d.autoRefreshChan)
@@ -1640,6 +1638,8 @@ func (d *Device) saveDeviceProfile() {
 // ResetSpeedProfiles will reset channel speed profile if it matches with the current speed profile
 // This is used when speed profile is deleted from the UI
 func (d *Device) ResetSpeedProfiles(profile string) {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	i := 0
 	for _, device := range d.Devices {
 		if device.Profile == profile {
@@ -2224,6 +2224,8 @@ func (d *Device) SchedulerLcdBrightness(value uint8) uint8 {
 
 // ChangeDeviceProfile will change device profile
 func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	if profile, ok := d.UserProfiles[profileName]; ok {
 		currentProfile := d.DeviceProfile
 		currentProfile.Active = false
@@ -2252,8 +2254,7 @@ func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
 		d.saveDeviceProfile()
 		d.setDeviceColor()
 		if !config.GetConfig().Manual {
-			d.timerSpeed.Stop()
-			d.updateDeviceSpeed()
+			d.resetSpeed.Store(true)
 		}
 		return 1
 	}
@@ -2326,6 +2327,8 @@ func (d *Device) SaveUserProfile(profileName string) uint8 {
 // UpdateSpeedProfile will update device channel speed.
 // If channelId is 0, all device channels will be updated
 func (d *Device) UpdateSpeedProfile(channelId int, profile string) uint8 {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	valid := false
 
 	// Check if the profile exists
@@ -2403,6 +2406,8 @@ func (d *Device) UpdateSpeedProfile(channelId int, profile string) uint8 {
 
 // UpdateSpeedProfileBulk will update device channel speed.
 func (d *Device) UpdateSpeedProfileBulk(channelIds []int, profile string) uint8 {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	valid := false
 
 	// Check if the profile exists
@@ -3320,30 +3325,44 @@ func (d *Device) getPSUTemperature() float32 {
 
 // updateDeviceSpeed will update device speed based on a temperature reading
 func (d *Device) updateDeviceSpeed() {
-	d.timerSpeed = time.NewTicker(time.Duration(temperaturePullingInterval) * time.Millisecond)
 	go func() {
 		tmp := make(map[int]string)
 		channelSpeeds := map[int]byte{}
 
+		d.speedProfileMu.Lock()
 		keys := make([]int, 0)
 		for k := range d.Devices {
 			keys = append(keys, k)
 		}
 
 		for _, k := range keys {
-			channelSpeeds[d.Devices[k].ChannelId] = byte(defaultSpeedValue)
+			pumpMinimum := byte(0)
+			if d.Devices[k].ContainsPump {
+				pumpMinimum = 50
+			}
+			channelSpeeds[d.Devices[k].ChannelId] = temperatures.StartupPWM(d.Devices[k].Profile, byte(defaultSpeedValue), pumpMinimum, false)
 		}
 
+		d.speedProfileMu.Unlock()
+		ticker := time.NewTimer(0)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-d.timerSpeed.C:
+			case <-d.speedRefreshChan:
+				return
+			case <-ticker.C:
+				d.speedProfileMu.Lock()
+				if d.stopping.Load() {
+					d.speedProfileMu.Unlock()
+					return
+				}
+				changed := false
+				if d.resetSpeed.Swap(false) {
+					clear(tmp)
+				}
 				for _, k := range keys {
 					var temp float32 = 0
-					profiles := temperatures.GetTemperatureProfile(d.Devices[k].Profile)
-					if profiles == nil {
-						// No such profile, default to Normal
-						profiles = temperatures.GetTemperatureProfile("Normal")
-					}
+					profiles := temperatures.SpeedProfile(d.Devices[k].Profile)
 
 					switch profiles.Sensor {
 					case temperatures.SensorTypeGPU:
@@ -3438,6 +3457,7 @@ func (d *Device) updateDeviceSpeed() {
 						}
 					case temperatures.SensorTypeExternalExecutable:
 						reading := profiles.PollExternalSensor()
+						reading = profiles.ExternalControlReading(reading, config.GetConfig().GraphProfiles, d.Devices[k].ContainsPump)
 						if reading.FailSafe {
 							delete(tmp, d.Devices[k].ChannelId)
 							duty := profiles.EmergencyDuty()
@@ -3445,7 +3465,7 @@ func (d *Device) updateDeviceSpeed() {
 								duty = max(duty, 50)
 							}
 							channelSpeeds[d.Devices[k].ChannelId] = duty
-							d.setSpeed(channelSpeeds, 0)
+							changed = true
 							continue
 						}
 						temp = profiles.ExternalCurveTemperature(*reading.LastValidCelsius, config.GetConfig().GraphProfiles)
@@ -3541,7 +3561,7 @@ func (d *Device) updateDeviceSpeed() {
 							fans = 100
 						}
 
-						cp := fmt.Sprintf("%s-%d-%f", d.Devices[k].Profile, d.Devices[k].ChannelId, temp)
+						cp := fmt.Sprintf("%s-%d-%f-%d-%d", d.Devices[k].Profile, d.Devices[k].ChannelId, temp, pump, fans)
 						if ok := tmp[d.Devices[k].ChannelId]; ok != cp {
 							tmp[d.Devices[k].ChannelId] = cp
 							if d.Devices[k].ContainsPump {
@@ -3551,7 +3571,7 @@ func (d *Device) updateDeviceSpeed() {
 							}
 							if channelSpeeds[d.Devices[k].ChannelId] != speed {
 								channelSpeeds[d.Devices[k].ChannelId] = speed
-								d.setSpeed(channelSpeeds, 0)
+								changed = true
 								if d.Debug {
 									logger.Log(logger.Fields{"serial": d.Serial, "pump": pump, "fans": fans, "temp": temp, "device": d.Devices[k].Name, "zeroRpm": profiles.ZeroRpm}).Info("updateDeviceSpeed()")
 								}
@@ -3597,16 +3617,18 @@ func (d *Device) updateDeviceSpeed() {
 									}
 									if channelSpeeds[d.Devices[k].ChannelId] != speed {
 										channelSpeeds[d.Devices[k].ChannelId] = speed
-										d.setSpeed(channelSpeeds, 0)
+										changed = true
 									}
 								}
 							}
 						}
 					}
 				}
-			case <-d.speedRefreshChan:
-				d.timerSpeed.Stop()
-				return
+				if changed {
+					d.setSpeed(channelSpeeds, 0)
+				}
+				d.speedProfileMu.Unlock()
+				ticker.Reset(time.Duration(temperaturePullingInterval) * time.Millisecond)
 			}
 		}
 	}()
@@ -3616,14 +3638,20 @@ func (d *Device) updateDeviceSpeed() {
 func (d *Device) setDefaults() {
 	channelDefaults := map[int]byte{}
 	for device := range d.Devices {
-		channelDefaults[device] = byte(defaultSpeedValue)
+		pumpMinimum := byte(0)
+		if d.Devices[device].ContainsPump {
+			pumpMinimum = 50
+		}
+		channelDefaults[device] = temperatures.StartupPWM(
+			d.Devices[device].Profile, byte(defaultSpeedValue), pumpMinimum, config.GetConfig().Manual,
+		)
 	}
 	d.setSpeed(channelDefaults, 0)
 }
 
 // setSpeed will generate a speed buffer and send it to a device
 func (d *Device) setSpeed(data map[int]byte, mode uint8) {
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -3674,7 +3702,7 @@ func (d *Device) setAutoRefresh() {
 		for {
 			select {
 			case <-d.timer.C:
-				if d.Exit {
+				if d.stopping.Load() {
 					return
 				}
 				d.setTemperatures()
@@ -3717,7 +3745,7 @@ func (d *Device) updateVrmCoolerProfile(val string) {
 
 // setDefaults will set default mode for all devices
 func (d *Device) getDeviceData() {
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 	// Speed
@@ -3755,7 +3783,7 @@ func (d *Device) getDeviceData() {
 	}
 
 	// Temperature
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 	response = d.read(modeGetTemperatures, dataTypeGetTemperatures, false, v2)
@@ -3896,6 +3924,8 @@ func (d *Device) getDeviceData() {
 
 // protectLiquidCooler will try to protect your liquid cooler when the temperature reaches critical point
 func (d *Device) protectLiquidCooler() {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	for _, device := range d.Devices {
 		if device.AIO {
 			if device.Temperature > float32(criticalAioCoolantTemp) {
@@ -5461,7 +5491,7 @@ func (d *Device) setupLCDImage() {
 			select {
 			default:
 				{
-					if d.Exit {
+					if d.stopping.Load() {
 						return
 					}
 					for _, device := range d.Devices {
@@ -5816,7 +5846,7 @@ func (d *Device) write(endpoint, bufferType, data []byte) []byte {
 
 	bufferR := make([]byte, bufferSize)
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return bufferR
 	}
 
@@ -5851,7 +5881,7 @@ func (d *Device) writeColor(data []byte) {
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -5867,7 +5897,7 @@ func (d *Device) writeColor(data []byte) {
 
 	chunks := common.ProcessMultiChunkPacket(buffer, maxBufferSizePerRequest)
 	for i, chunk := range chunks {
-		if d.Exit {
+		if d.stopping.Load() {
 			break
 		}
 		if i == 0 {
@@ -5889,7 +5919,7 @@ func (d *Device) writeColorEx(data []byte, _ int) {
 	if !d.DeviceProfile.OpenRGBIntegration {
 		return
 	}
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -5912,7 +5942,7 @@ func (d *Device) writeColorCluster(data []byte, _ int) {
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -5943,7 +5973,7 @@ func (d *Device) writeColorCluster(data []byte, _ int) {
 
 	chunks := common.ProcessMultiChunkPacket(buffer, maxBufferSizePerRequest)
 	for i, chunk := range chunks {
-		if d.Exit {
+		if d.stopping.Load() {
 			break
 		}
 		if i == 0 {
@@ -5979,7 +6009,7 @@ func (d *Device) startQueueWorker() {
 		for data := range d.queue {
 			d.deviceLock.Lock()
 
-			if d.Exit {
+			if d.stopping.Load() {
 				d.deviceLock.Unlock()
 				return
 			}
@@ -6011,7 +6041,7 @@ func (d *Device) startQueueWorker() {
 
 			chunks := common.ProcessMultiChunkPacket(buffer, maxBufferSizePerRequest)
 			for i, chunk := range chunks {
-				if d.Exit {
+				if d.stopping.Load() {
 					break
 				}
 				if i == 0 {
@@ -6040,7 +6070,7 @@ func (d *Device) transferToLcd(buffer []byte, lcdDevice *hid.Device) {
 
 	chunks := common.ProcessMultiChunkPacket(buffer, maxLCDBufferSizePerRequest)
 	for i, chunk := range chunks {
-		if d.Exit {
+		if d.stopping.Load() {
 			break
 		}
 
@@ -6080,7 +6110,7 @@ func (d *Device) transfer(endpoint, buffer []byte, psu bool, v2 byte) ([]byte, e
 	defer d.mutex.Unlock()
 
 	bufferR := make([]byte, bufferSize)
-	if d.Exit {
+	if d.stopping.Load() {
 		bufferW := make([]byte, bufferSizeWrite)
 		bufferW[2] = 0x01
 		endpointHeaderPosition := bufferW[headerSize : headerSize+len(endpoint)]
@@ -6112,7 +6142,7 @@ func (d *Device) transfer(endpoint, buffer []byte, psu bool, v2 byte) ([]byte, e
 			logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to write to a device")
 		}
 
-		if _, err := d.dev.Read(bufferR); err != nil {
+		if _, err := d.dev.ReadWithTimeout(bufferR, time.Second); err != nil {
 			logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to read data from device")
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"OpenLinkHub/src/config"
 	"OpenLinkHub/src/dashboard"
 	"OpenLinkHub/src/logger"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -21,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -660,7 +662,7 @@ func UpdateTemperatureProfileGraph(profile string, updateType uint8, points []Po
 	}
 
 	pf = cloneTemperatureProfile(pf)
-	pf.Points[updateType] = points
+	pf.Points[updateType] = slices.Clone(points)
 
 	err := saveProfileToDisk(profile, pf)
 	if err != nil {
@@ -702,6 +704,9 @@ func GetTemperatureProfile(profile string) *TemperatureProfileData {
 	mutex.Lock()
 	defer mutex.Unlock()
 
+	if temperatures == nil {
+		return nil
+	}
 	if value, ok := temperatures.Profiles[profile]; ok {
 		value = cloneTemperatureProfile(value)
 		return &value
@@ -815,7 +820,7 @@ func LoadUserProfiles(profiles map[string]TemperatureProfileData) {
 func saveProfileToDisk(profile string, values TemperatureProfileData) error {
 	profileLocation := location + profile + ".json"
 
-	if err := common.SaveJsonData(profileLocation, values); err != nil {
+	if err := writeTemperatureProfile(location, profile, values); err != nil {
 		logger.Log(logger.Fields{"error": err, "location": profileLocation}).Error("Unable to save temperature profile data")
 		return err
 	}
@@ -876,7 +881,10 @@ func GetNVIDIAGpuTemperature(gpuIndex int) float32 {
 		return 0
 	}
 
-	cmd := exec.Command("nvidia-smi", "-i", strconv.Itoa(gpuIndex), "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "-i", strconv.Itoa(gpuIndex), "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits")
+	cmd.WaitDelay = 100 * time.Millisecond
 	output, err := cmd.Output()
 	if err != nil {
 		return 0

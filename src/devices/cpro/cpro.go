@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sstallion/go-hid"
@@ -104,7 +105,10 @@ type Device struct {
 	autoRefreshChan         chan struct{}
 	speedRefreshChan        chan struct{}
 	timer                   *time.Ticker
-	timerSpeed              *time.Ticker
+	speedStop               sync.Once
+	stopping                atomic.Bool
+	speedProfileMu          sync.Mutex
+	resetSpeed              atomic.Bool
 	mutex                   sync.Mutex
 	deviceLock              sync.Mutex
 	RGBModes                []string
@@ -238,7 +242,6 @@ func Init(vendorId, productId uint16, serial, path string) *common.Device {
 		autoRefreshChan:  make(chan struct{}),
 		speedRefreshChan: make(chan struct{}),
 		timer:            &time.Ticker{},
-		timerSpeed:       &time.Ticker{},
 	}
 
 	// Bootstrap
@@ -333,6 +336,7 @@ func (d *Device) GetRgbProfiles() interface{} {
 
 // Stop will stop all device operations and switch a device back to hardware mode
 func (d *Device) Stop() {
+	d.stopping.Store(true)
 	d.Exit = true
 	lightChannels := 0
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device...")
@@ -357,10 +361,7 @@ func (d *Device) Stop() {
 	go func() {
 		once.Do(func() {
 			if !config.GetConfig().Manual {
-				d.timerSpeed.Stop()
-				if d.speedRefreshChan != nil {
-					close(d.speedRefreshChan)
-				}
+				d.speedStop.Do(func() { close(d.speedRefreshChan) })
 			}
 			if d.autoRefreshChan != nil {
 				close(d.autoRefreshChan)
@@ -379,6 +380,7 @@ func (d *Device) Stop() {
 
 // StopDirty will device in a dirty way
 func (d *Device) StopDirty() uint8 {
+	d.stopping.Store(true)
 	d.Exit = true
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device (dirty)...")
 	d.timer.Stop()
@@ -386,10 +388,7 @@ func (d *Device) StopDirty() uint8 {
 	go func() {
 		once.Do(func() {
 			if !config.GetConfig().Manual {
-				d.timerSpeed.Stop()
-				if d.speedRefreshChan != nil {
-					close(d.speedRefreshChan)
-				}
+				d.speedStop.Do(func() { close(d.speedRefreshChan) })
 			}
 			if d.autoRefreshChan != nil {
 				close(d.autoRefreshChan)
@@ -735,7 +734,9 @@ func (d *Device) setDefaults() {
 	channelDefaults := map[int]byte{}
 	for device := range d.Devices {
 		if d.Devices[device].HasSpeed {
-			channelDefaults[device] = byte(defaultSpeedValue)
+			channelDefaults[device] = temperatures.StartupPWM(
+				d.Devices[device].Profile, byte(defaultSpeedValue), 0, config.GetConfig().Manual,
+			)
 		}
 	}
 	d.setSpeed(channelDefaults)
@@ -746,11 +747,11 @@ func (d *Device) setSpeed(data map[int]byte) {
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 	for channel, value := range data {
-		if d.Exit {
+		if d.stopping.Load() {
 			return
 		}
 		_, err := d.transfer(cmdSetSpeed, []byte{byte(channel), value})
@@ -764,6 +765,8 @@ func (d *Device) setSpeed(data map[int]byte) {
 // ResetSpeedProfiles will reset channel speed profile if it matches with the current speed profile
 // This is used when speed profile is deleted from the UI
 func (d *Device) ResetSpeedProfiles(profile string) {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	i := 0
 	for _, device := range d.Devices {
 		if device.HasSpeed {
@@ -1285,6 +1288,8 @@ func (d *Device) SchedulerBrightness(value uint8) uint8 {
 
 // ChangeDeviceProfile will change device profile
 func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	if profile, ok := d.UserProfiles[profileName]; ok {
 		currentProfile := d.DeviceProfile
 		currentProfile.Active = false
@@ -1315,8 +1320,7 @@ func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
 		d.saveDeviceProfile()
 		d.setDeviceColor(true)
 		if !config.GetConfig().Manual {
-			d.timerSpeed.Stop()
-			d.updateDeviceSpeed()
+			d.resetSpeed.Store(true)
 		}
 		return 1
 	}
@@ -1377,6 +1381,8 @@ func (d *Device) DeleteDeviceProfile(profileName string) uint8 {
 
 // UpdateSpeedProfile will update device channel speed.
 func (d *Device) UpdateSpeedProfile(channelId int, profile string) uint8 {
+	d.speedProfileMu.Lock()
+	defer d.speedProfileMu.Unlock()
 	// Check if the profile exists
 	profiles := temperatures.GetTemperatureProfile(profile)
 	if profiles == nil {
@@ -1555,7 +1561,7 @@ func (d *Device) getDeviceData() {
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -2356,7 +2362,7 @@ func (d *Device) setAutoRefresh() {
 		for {
 			select {
 			case <-d.timer.C:
-				if d.Exit {
+				if d.stopping.Load() {
 					return
 				}
 				d.setTemperatures()
@@ -2371,21 +2377,28 @@ func (d *Device) setAutoRefresh() {
 
 // updateDeviceSpeed will update device speed based on a temperature reading
 func (d *Device) updateDeviceSpeed() {
-	d.timerSpeed = time.NewTicker(time.Duration(temperaturePullingInterval) * time.Millisecond)
 	go func() {
 		tmp := make(map[int]string)
+		ticker := time.NewTimer(0)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-d.timerSpeed.C:
+			case <-d.speedRefreshChan:
+				return
+			case <-ticker.C:
+				d.speedProfileMu.Lock()
+				if d.stopping.Load() {
+					d.speedProfileMu.Unlock()
+					return
+				}
+				if d.resetSpeed.Swap(false) {
+					clear(tmp)
+				}
 				var temp float32 = 0
 				for _, device := range d.Devices {
 					if device.HasSpeed {
 						channelSpeeds := map[int]byte{}
-						profiles := temperatures.GetTemperatureProfile(device.Profile)
-						if profiles == nil {
-							// No such profile, default to Normal
-							profiles = temperatures.GetTemperatureProfile("Normal")
-						}
+						profiles := temperatures.SpeedProfile(device.Profile)
 
 						switch profiles.Sensor {
 						case temperatures.SensorTypeGPU:
@@ -2468,6 +2481,7 @@ func (d *Device) updateDeviceSpeed() {
 							}
 						case temperatures.SensorTypeExternalExecutable:
 							reading := profiles.PollExternalSensor()
+							reading = profiles.ExternalControlReading(reading, config.GetConfig().GraphProfiles, false)
 							if reading.FailSafe {
 								delete(tmp, device.ChannelId)
 								duty := profiles.EmergencyDuty()
@@ -2537,7 +2551,7 @@ func (d *Device) updateDeviceSpeed() {
 							if fans > 100 {
 								fans = 100
 							}
-							cp := fmt.Sprintf("%s-%d-%f", device.Profile, device.ChannelId, temp)
+							cp := fmt.Sprintf("%s-%d-%f-%d", device.Profile, device.ChannelId, temp, fans)
 							if ok := tmp[device.ChannelId]; ok != cp {
 								tmp[device.ChannelId] = cp
 								channelSpeeds[device.ChannelId] = byte(fans)
@@ -2564,9 +2578,8 @@ func (d *Device) updateDeviceSpeed() {
 						}
 					}
 				}
-			case <-d.speedRefreshChan:
-				d.timerSpeed.Stop()
-				return
+				d.speedProfileMu.Unlock()
+				ticker.Reset(time.Duration(temperaturePullingInterval) * time.Millisecond)
 			}
 		}
 	}()
@@ -2576,7 +2589,7 @@ func (d *Device) writeColor(data []byte, lightChannels int, portId byte) {
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -2642,7 +2655,7 @@ func (d *Device) writeColorEx(data []byte, index int) {
 	if !d.DeviceProfile.OpenRGBIntegration {
 		return
 	}
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -2669,7 +2682,7 @@ func (d *Device) writeColorCluster(data []byte, index int) {
 		return
 	}
 
-	if d.Exit {
+	if d.stopping.Load() {
 		return
 	}
 
@@ -2698,7 +2711,7 @@ func (d *Device) startQueueWorker() {
 
 	go func() {
 		for packetMap := range d.queue {
-			if d.Exit {
+			if d.stopping.Load() {
 				return
 			}
 
@@ -2744,7 +2757,7 @@ func (d *Device) transfer(endpoint byte, commands []byte) ([]byte, error) {
 		return bufferR, err
 	}
 
-	if _, err := d.dev.Read(bufferR); err != nil {
+	if _, err := d.dev.ReadWithTimeout(bufferR, time.Second); err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to read data from device")
 		return bufferR, err
 	}

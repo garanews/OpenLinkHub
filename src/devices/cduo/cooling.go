@@ -66,6 +66,15 @@ func (d *Device) recordRPM(channelID int, rpm *int16) {
 	}
 }
 
+func (d *Device) invalidateRPM() {
+	d.coolingMu.Lock()
+	defer d.coolingMu.Unlock()
+	for id, channel := range d.cooling {
+		channel.RPM = nil
+		d.cooling[id] = channel
+	}
+}
+
 func (d *Device) recordCommand(data map[int]byte, accepted *bool) {
 	d.coolingMu.Lock()
 	defer d.coolingMu.Unlock()

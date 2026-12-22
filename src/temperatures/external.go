@@ -2,10 +2,11 @@ package temperatures
 
 import (
 	"OpenLinkHub/src/logger"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"golang.org/x/sys/unix"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ const (
 
 	externalSampleInterval = time.Second
 	externalIdleRetention  = time.Minute
+	externalReuseWindow    = 6 * time.Second
 	externalOutputLimit    = 256
 )
 
@@ -50,11 +52,12 @@ type externalSensor struct {
 }
 
 type externalSampler struct {
-	mu      sync.Mutex
-	sensors map[externalKey]*externalSensor
-	swept   time.Time
-	run     func(context.Context, string) (float32, string)
-	log     func(externalKey, string)
+	mu           sync.Mutex
+	sensors      map[externalKey]*externalSensor
+	runningPaths map[string]bool
+	swept        time.Time
+	run          func(context.Context, string) (float32, string)
+	log          func(externalKey, string)
 }
 
 var externalSamplerInstance = externalSampler{
@@ -92,6 +95,9 @@ func (p TemperatureProfileData) externalKey() externalKey {
 // PollExternalSensor schedules a reading if due and returns immediately. The
 // previous successful reading remains usable during a poll until its deadline.
 func (p TemperatureProfileData) PollExternalSensor() ExternalReading {
+	if p.Device == "" {
+		return ExternalReading{State: "error", FailSafe: true, Failure: "profile-or-executable-missing"}
+	}
 	return externalSamplerInstance.poll(p.externalKey())
 }
 
@@ -131,6 +137,10 @@ func (s *externalSampler) poll(key externalKey) ExternalReading {
 		sensor = &externalSensor{reading: ExternalReading{State: "pending", FailSafe: true}}
 		s.sensors[key] = sensor
 	}
+	if now.Sub(sensor.lastAccess) > externalReuseWindow && sensor.reading.State == "ok" {
+		sensor.reading.State = "pending"
+		sensor.reading.FailSafe = true
+	}
 	sensor.lastAccess = now
 	logTimeout := false
 	if sensor.running {
@@ -143,9 +153,20 @@ func (s *externalSampler) poll(key externalKey) ExternalReading {
 			logTimeout = true
 		}
 	} else if now.Sub(sensor.started) >= externalSampleInterval {
-		sensor.running = true
-		sensor.started = now
-		go s.sample(key, sensor, now.Add(key.timeout))
+		if s.runningPaths[key.path] {
+			// A different profile or an edited timeout cannot spawn a duplicate.
+			sensor.reading.State = "pending"
+			sensor.reading.FailSafe = true
+			sensor.reading.Failure = ""
+		} else {
+			if s.runningPaths == nil {
+				s.runningPaths = make(map[string]bool)
+			}
+			s.runningPaths[key.path] = true
+			sensor.running = true
+			sensor.started = now
+			go s.sample(key, sensor, now.Add(key.timeout))
+		}
 	}
 	result := sensor.reading
 	s.mu.Unlock()
@@ -167,6 +188,7 @@ func (s *externalSampler) sample(key externalKey, sensor *externalSensor, deadli
 	s.mu.Lock()
 	wasError := sensor.reading.State == "error"
 	sensor.running = false
+	delete(s.runningPaths, key.path)
 	if failure != "" {
 		sensor.reading.State = "error"
 		sensor.reading.FailSafe = true
@@ -214,37 +236,30 @@ func GetExternalBinaryTemperature(path string) float32 {
 }
 
 type externalOutput struct {
-	buffer   bytes.Buffer
-	overflow bool
-}
-
-func (o *externalOutput) Write(p []byte) (int, error) {
-	room := externalOutputLimit - o.buffer.Len()
-	o.overflow = o.overflow || len(p) > room
-	o.buffer.Write(p[:min(room, len(p))])
-	return len(p), nil
+	bytes []byte
+	err   error
 }
 
 func runExternalExecutable(ctx context.Context, path string) (float32, string) {
-	cmd := exec.CommandContext(ctx, path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	killGroup := func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	cmd.Cancel = killGroup
-	cmd.WaitDelay = 100 * time.Millisecond
-	var output externalOutput
-	cmd.Stdout = &output
-	err := cmd.Run()
-	if cmd.Process != nil {
-		// Collect descendants which remain in the group after the leader exits.
-		_ = killGroup()
+	if ctx.Err() != nil {
+		return 0, "timeout"
 	}
 
+	read, write, err := os.Pipe()
+	if err != nil {
+		return 0, "start-error"
+	}
+	defer read.Close()
+
+	cmd := exec.Command(path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = write
+	err = cmd.Start()
+	_ = write.Close()
+	var output externalOutput
+	if err == nil {
+		output, err = waitExternalExecutable(ctx, cmd, read)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return 0, "timeout"
@@ -260,11 +275,11 @@ func runExternalExecutable(ctx context.Context, path string) (float32, string) {
 			return 0, "exit-error"
 		}
 		return 0, "start-error"
-	case output.overflow:
+	case len(output.bytes) > externalOutputLimit:
 		return 0, "output-too-large"
 	}
 
-	raw := strings.TrimSpace(output.buffer.String())
+	raw := strings.TrimSpace(string(output.bytes))
 	if raw == "" {
 		return 0, "empty-output"
 	}
@@ -277,6 +292,70 @@ func runExternalExecutable(ctx context.Context, path string) (float32, string) {
 		return 0, "invalid-temperature"
 	}
 	return float32(rounded), ""
+}
+
+// Wait for the process to exit before reaping it. Its unreaped PID pins
+// the process group ID until cleanup has finished.
+func waitExternalExecutable(ctx context.Context, cmd *exec.Cmd, read *os.File) (externalOutput, error) {
+	pid := cmd.Process.Pid
+	exited := make(chan error, 1)
+	output := make(chan externalOutput, 1)
+	go func() {
+		var status unix.Siginfo
+		for {
+			err := unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOWAIT, nil)
+			if !errors.Is(err, unix.EINTR) {
+				exited <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer read.Close()
+		data, err := io.ReadAll(io.LimitReader(read, externalOutputLimit+1))
+		output <- externalOutput{data, err}
+	}()
+
+	select {
+	case err := <-exited:
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = read.Close()
+			_ = cmd.Wait()
+			return <-output, err
+		}
+	case <-ctx.Done():
+		_ = unix.Kill(-pid, unix.SIGKILL)
+		_ = read.Close()
+		<-exited
+		_ = cmd.Wait()
+		return <-output, ctx.Err()
+	}
+
+	var result externalOutput
+	var pipeErr error
+	var received bool
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case result = <-output:
+		received = true
+		pipeErr = result.err
+	case <-timer.C:
+		pipeErr = exec.ErrWaitDelay
+	case <-ctx.Done():
+		pipeErr = ctx.Err()
+	}
+	_ = unix.Kill(-pid, unix.SIGKILL)
+	_ = read.Close()
+	if !received {
+		result = <-output
+	}
+	err := cmd.Wait()
+	if err != nil {
+		return result, err
+	}
+	return result, pipeErr
 }
 
 // UpdateExternalProfile applies settings only to an existing executable profile.
@@ -298,7 +377,7 @@ func UpdateExternalProfile(name string, timeoutMillis, pwm int) error {
 		return errors.New("no editable external executable profile with that name")
 	}
 	profile.ExternalTimeoutMillis, profile.EmergencyPWM = timeoutMillis, pwm
-	if err := writeExternalProfile(location, name, profile); err != nil {
+	if err := writeTemperatureProfile(location, name, profile); err != nil {
 		logger.Log(logger.Fields{"profile": name, "error": err}).Error("Unable to save external sensor settings")
 		return errors.New("unable to save external sensor settings")
 	}
@@ -306,7 +385,7 @@ func UpdateExternalProfile(name string, timeoutMillis, pwm int) error {
 	return nil
 }
 
-func writeExternalProfile(dir, name string, profile TemperatureProfileData) error {
+func writeTemperatureProfile(dir, name string, profile TemperatureProfileData) error {
 	file, err := os.CreateTemp(dir, ".temperature-profile-*")
 	if err != nil {
 		return err
@@ -314,10 +393,91 @@ func writeExternalProfile(dir, name string, profile TemperatureProfileData) erro
 	defer os.Remove(file.Name())
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "    ")
+	target := filepath.Join(dir, name+".json")
+	if existing, err := os.Stat(target); err == nil {
+		if err := file.Chmod(existing.Mode().Perm()); err != nil {
+			_ = file.Close()
+			return err
+		}
+	}
 	writeErr := encoder.Encode(profile)
+	syncErr := file.Sync()
 	closeErr := file.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), filepath.Join(dir, name+".json"))
+	return os.Rename(file.Name(), target)
+}
+
+// SpeedProfile keeps unnamed channels on the default curve, but an explicitly
+// assigned profile which disappeared must not silently lower cooling.
+func SpeedProfile(name string) *TemperatureProfileData {
+	if name == "" {
+		name = "Normal"
+	}
+	if profile := GetTemperatureProfile(name); profile != nil {
+		return profile
+	}
+	return &TemperatureProfileData{Sensor: SensorTypeExternalExecutable}
+}
+
+// StartupPWM preserves the ordinary startup setting except when an automatic
+// executable profile has not yet supplied a usable reading.
+func StartupPWM(name string, fallback, pumpMinimum byte, manual bool) byte {
+	if !manual {
+		if profile := GetTemperatureProfile(name); profile != nil {
+			if profile.Sensor == SensorTypeExternalExecutable {
+				return max(profile.EmergencyDuty(), pumpMinimum)
+			}
+		} else if name != "" {
+			return DefaultEmergencyPWM
+		}
+	}
+	return fallback
+}
+
+// ExternalControlReading checks the parts of the configured curve needed by
+// this channel before handing a valid sensor reading back to the controller.
+func (p TemperatureProfileData) ExternalControlReading(reading ExternalReading, graph, pump bool) ExternalReading {
+	if reading.FailSafe {
+		return reading
+	}
+	valid := false
+	if reading.LastValidCelsius == nil {
+		reading.FailSafe = true
+		reading.State = "pending"
+		return reading
+	}
+	if graph {
+		index := uint8(1)
+		if pump {
+			index = 0
+		}
+		points := p.Points[index]
+		valid = len(points) > 0
+		for _, point := range points {
+			x, y := float64(point.X), float64(point.Y)
+			valid = valid && !math.IsNaN(x) && !math.IsInf(x, 0) && y >= 0 && y <= 100
+		}
+	} else {
+		for _, band := range p.Profiles {
+			duty := band.Fans
+			if pump {
+				duty = band.Pump
+			}
+			if band.Max < band.Min+0.1 {
+				continue
+			}
+			valid = duty <= 100
+			if *reading.LastValidCelsius <= band.Max {
+				break
+			}
+		}
+	}
+	if !valid {
+		reading.FailSafe = true
+		reading.State = "error"
+		reading.Failure = "invalid-curve"
+	}
+	return reading
 }

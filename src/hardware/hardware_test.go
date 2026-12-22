@@ -421,3 +421,23 @@ func TestRAMPageCacheAndAvailability(t *testing.T) {
 		t.Fatalf("unavailable cache should not invalidate the other fields: %+v", memory)
 	}
 }
+
+func TestGPUInstantaneousPowerAndInvalidVRAM(t *testing.T) {
+	f := newFixture(t)
+	address := "0000:01:00.0"
+	device := f.pci(address, "0x038000", "0x1002", "0x1234", "amdgpu")
+	f.attrs(device, map[string]string{"mem_info_vram_used": "16000", "mem_info_vram_total": "8000"})
+	f.chip(device, "hwmon6", "amdgpu", map[string]string{
+		"power1_input": "12500000", "power1_average": "21000000", "power1_label": "PPT",
+	})
+	// Canonical PCI identity survives duplicate discovery paths.
+	symlink(t, device, filepath.Join(f.sys, "bus/pci/devices/0000:01:01.0"))
+	gpus := f.gpus(context.Background(), f.hwmon())
+	if len(gpus) != 1 || gpus[0].PCIAddress != address || gpus[0].PowerLabel != "PPT (instantaneous)" {
+		t.Fatalf("unexpected GPU metadata: %+v", gpus)
+	}
+	value(t, gpus[0].PowerWatts, 12.5)
+	if gpus[0].VRAMUsedBytes != nil {
+		t.Fatal("inconsistent usage should be unavailable")
+	}
+}

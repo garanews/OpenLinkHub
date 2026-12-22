@@ -34,13 +34,15 @@ func (c collector) gpus(ctx context.Context, chips []hwmon) []GPU {
 
 	gpus := []GPU{}
 	smiDevices := make(map[string]bool)
+	seenDevices := make(map[string]bool)
+	suspendedNvidia := false
 	for _, path := range glob(c.sys, "bus/pci/devices/*") {
 		addr := filepath.Base(path)
 		if !pciAddress.MatchString(addr) {
 			continue
 		}
 		device, err := filepath.EvalSymlinks(path)
-		if err != nil {
+		if err != nil || seenDevices[device] {
 			continue
 		}
 		class, _ := strconv.ParseUint(read(device, "class"), 0, 32)
@@ -64,24 +66,31 @@ func (c collector) gpus(ctx context.Context, chips []hwmon) []GPU {
 			gpu.Model = c.pciNames[strings.TrimPrefix(vendorID, "0x")+":"+strings.TrimPrefix(deviceID, "0x")]
 		}
 		// Avoid sampling runtime-suspended hardware where the driver reports its state.
-		if read(device, "power/runtime_status") != "suspended" {
+		suspended := runtimeSuspended(device)
+		if !suspended {
 			readGPU(&gpu, device, chips)
 			if driver == "nvidia" {
 				smiDevices[addr] = true
 			}
+		} else if driver == "nvidia" {
+			suspendedNvidia = true
 		}
 		if _, err := os.Stat(path); err == nil {
 			gpus = append(gpus, gpu)
+			seenDevices[device] = true
 		}
 	}
 	var vendorData map[string]GPU
-	if len(smiDevices) > 0 && c.nvidiaSMI != "" {
+	if len(smiDevices) > 0 && !suspendedNvidia && c.nvidiaSMI != "" {
 		vendorData = queryNvidia(ctx, c.nvidiaSMI)
 	}
 	for i := range gpus {
 		gpu := &gpus[i]
 		if data, ok := vendorData[gpu.PCIAddress]; ok && smiDevices[gpu.PCIAddress] {
 			fillNvidia(gpu, data)
+		}
+		if gpu.VRAMUsedBytes != nil && gpu.VRAMTotalBytes != nil && *gpu.VRAMUsedBytes > *gpu.VRAMTotalBytes {
+			gpu.VRAMUsedBytes = nil
 		}
 		if gpu.Model == "" {
 			gpu.Model = fmt.Sprintf("PCI GPU [%s:%s]", strings.TrimPrefix(gpu.VendorID, "0x"), strings.TrimPrefix(gpu.DeviceID, "0x"))
@@ -139,11 +148,11 @@ func readGPU(gpu *GPU, device string, chips []hwmon) {
 			gpu.FanRPM = unsigned(chip.dir, "fan1_input")
 		}
 		if gpu.PowerWatts == nil && gpu.PowerCapWatts == nil {
-			gpu.PowerWatts = watts(chip.dir, "power1_average")
-			measurement := "average"
+			gpu.PowerWatts = watts(chip.dir, "power1_input")
+			measurement := "instantaneous"
 			if gpu.PowerWatts == nil {
-				gpu.PowerWatts = watts(chip.dir, "power1_input")
-				measurement = "instantaneous"
+				gpu.PowerWatts = watts(chip.dir, "power1_average")
+				measurement = "average"
 			}
 			gpu.PowerCapWatts = watts(chip.dir, "power1_cap")
 			if gpu.PowerWatts != nil || gpu.PowerCapWatts != nil {
@@ -177,6 +186,7 @@ func queryNvidia(ctx context.Context, executable string) map[string]GPU {
 	cmd := exec.CommandContext(ctx, executable,
 		"--query-gpu=pci.bus_id,name,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw,power.limit",
 		"--format=csv,noheader,nounits")
+	cmd.WaitDelay = 100 * time.Millisecond
 	data, err := cmd.Output()
 	if err != nil {
 		return nil

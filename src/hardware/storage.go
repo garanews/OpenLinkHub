@@ -1,8 +1,10 @@
 package hardware
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -46,17 +48,39 @@ func (c collector) storage(chips []hwmon) []Storage {
 		if chip.name == "nvme" {
 			disk.Kind = "nvme"
 		}
-		if read(chip.device, "power/runtime_status") != "suspended" {
-			disk.Celsius = temperature(chip.dir, "temp1_input")
+		if !runtimeSuspended(chip.device) {
+			if temp := temperature(chip.dir, "temp1_input"); temp != nil {
+				keepMax(&disk.Celsius, *temp)
+			}
 		}
 		devices[chip.device] = disk
 	}
 
-	disks := make([]Storage, 0, len(devices))
-	for device, disk := range devices {
+	byID := make(map[string]Storage, len(devices))
+	for _, device := range slices.Sorted(maps.Keys(devices)) {
+		disk := devices[device]
 		if disk.ID == "" {
 			disk.ID = c.storageID(device, disk.Kind)
 		}
+		if existing, ok := byID[disk.ID]; ok {
+			if disk.Celsius != nil {
+				keepMax(&existing.Celsius, *disk.Celsius)
+			}
+			if existing.Model == "" {
+				existing.Model = disk.Model
+			}
+			if existing.Driver == "" {
+				existing.Driver = disk.Driver
+			}
+			if existing.Kind == "" {
+				existing.Kind = disk.Kind
+			}
+			disk = existing
+		}
+		byID[disk.ID] = disk
+	}
+	disks := make([]Storage, 0, len(byID))
+	for _, disk := range byID {
 		disks = append(disks, disk)
 	}
 	sort.Slice(disks, func(i, j int) bool { return disks[i].ID < disks[j].ID })

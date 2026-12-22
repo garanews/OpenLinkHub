@@ -233,3 +233,9 @@ func (c collector) ram() *RAM {
 	}
 	return &RAM{TotalBytes: memory.Total, UsedBytes: memory.Used, AvailableBytes: memory.Available, PageCacheBytes: memory.Cached}
 }
+
+// A runtime suspend transition should not trigger fresh sensor polling.
+func runtimeSuspended(device string) bool {
+	state := read(device, "power/runtime_status")
+	return state == "suspended" || state == "suspending"
+}

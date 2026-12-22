@@ -10,10 +10,12 @@ import (
 	"OpenLinkHub/src/logger"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 )
 
 type Dashboard struct {
@@ -45,9 +47,10 @@ type Dashboard struct {
 }
 
 var (
-	location  = ""
-	dashboard Dashboard
-	upgrade   = map[string]any{
+	dashboardMu sync.RWMutex
+	location    = ""
+	dashboard   Dashboard
+	upgrade     = map[string]any{
 		"showCpu":              true,
 		"showGpu":              true,
 		"showRam":              true,
@@ -75,6 +78,12 @@ var (
 
 // Init will initialize a new config object
 func Init() {
+	dashboardMu.Lock()
+	defer dashboardMu.Unlock()
+	loadDashboard()
+}
+
+func loadDashboard() {
 	location = config.GetConfig().ConfigPath + "/dashboard.json"
 	upgradeFile()
 	file, err := os.Open(location)
@@ -88,9 +97,11 @@ func Init() {
 	if err != nil {
 		panic(err.Error())
 	}
-	if err = json.NewDecoder(file).Decode(&dashboard); err != nil {
+	var settings Dashboard
+	if err = json.NewDecoder(file).Decode(&settings); err != nil {
 		panic(err.Error())
 	}
+	dashboard = settings
 	loadThemes()
 
 	if len(dashboard.Theme) == 0 {
@@ -130,7 +141,7 @@ func upgradeFile() {
 			SessionLifetime:      60,
 			AuthPassword:         "",
 		}
-		if SaveDashboardSettings(dash, false) == 1 {
+		if saveDashboardSettings(dash, false) == 1 {
 			logger.Log(logger.Fields{"file": location}).Info("Dashboard file is created.")
 		} else {
 			logger.Log(logger.Fields{"file": location}).Warn("Unable to create dashboard file.")
@@ -169,7 +180,7 @@ func upgradeFile() {
 
 		// Save on change
 		if save {
-			SaveDashboardSettings(data, false)
+			saveDashboardSettings(data, false)
 		} else {
 			logger.Log(logger.Fields{"file": location}).Info("Nothing to upgrade.")
 		}
@@ -209,20 +220,32 @@ func loadThemes() {
 
 // SaveDashboardSettings will save dashboard settings
 func SaveDashboardSettings(data any, reload bool) uint8 {
+	dashboardMu.Lock()
+	defer dashboardMu.Unlock()
+	return saveDashboardSettings(data, reload)
+}
+
+func saveDashboardSettings(data any, reload bool) uint8 {
 	if err := common.SaveJsonData(location, data); err != nil {
 		logger.Log(logger.Fields{"error": err, "location": location}).Error("Unable to save dashboard data")
 		return 0
 	}
 
 	if reload {
-		Init()
+		loadDashboard()
 	}
 	return 1
 }
 
 // GetDashboard will return Dashboard struct
 func GetDashboard() Dashboard {
-	return dashboard
+	dashboardMu.RLock()
+	defer dashboardMu.RUnlock()
+	result := dashboard
+	result.Devices = slices.Clone(result.Devices)
+	result.Themes = slices.Clone(result.Themes)
+	result.KeyboardLayouts = maps.Clone(result.KeyboardLayouts)
+	return result
 }
 
 func roundFloat(val float64, precision uint) float64 {
@@ -255,32 +278,29 @@ func (d Dashboard) Temperature(celsius float32) []string {
 }
 
 func GetDevices() []string {
-	return dashboard.Devices
+	dashboardMu.RLock()
+	defer dashboardMu.RUnlock()
+	return slices.Clone(dashboard.Devices)
 }
 
 func AddDevice(serial string) uint8 {
+	dashboardMu.Lock()
+	defer dashboardMu.Unlock()
 	if slices.Contains(dashboard.Devices, serial) {
 		return 0
 	}
-	dashboard.Devices = append(dashboard.Devices, serial)
-
-	SaveDashboardSettings(dashboard, true)
-	return 1
+	settings := dashboard
+	settings.Devices = append(slices.Clone(settings.Devices), serial)
+	return saveDashboardSettings(settings, true)
 }
 
 func RemoveDevice(serial string) uint8 {
+	dashboardMu.Lock()
+	defer dashboardMu.Unlock()
 	if !slices.Contains(dashboard.Devices, serial) {
 		return 0
 	}
-
-	filtered := dashboard.Devices[:0]
-	for _, d := range dashboard.Devices {
-		if d != serial {
-			filtered = append(filtered, d)
-		}
-	}
-	dashboard.Devices = filtered
-
-	SaveDashboardSettings(dashboard, true)
-	return 1
+	settings := dashboard
+	settings.Devices = slices.DeleteFunc(slices.Clone(settings.Devices), func(device string) bool { return device == serial })
+	return saveDashboardSettings(settings, true)
 }

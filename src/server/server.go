@@ -37,6 +37,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -455,7 +457,9 @@ func updateExternalSensorSettings(w http.ResponseWriter, r *http.Request) {
 		TimeoutMillis int    `json:"externalTimeoutMillis"`
 		EmergencyPWM  int    `json:"emergencyPwm"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(any)) != io.EOF {
 		resp := &Response{Code: http.StatusBadRequest, Message: "Invalid external sensor settings"}
 		resp.Send(w)
 		return
@@ -1666,10 +1670,12 @@ func setExternalHubCustomLedCount(w http.ResponseWriter, r *http.Request) {
 
 // getDashboardSettings will get dashboard settings
 func getDashboardSettings(w http.ResponseWriter, _ *http.Request) {
+	settings := dashboard.GetDashboard()
+	settings.AuthPassword = ""
 	resp := &Response{
 		Code:      http.StatusOK,
 		Status:    1,
-		Dashboard: dashboard.GetDashboard(),
+		Dashboard: settings,
 	}
 	resp.Send(w)
 }
@@ -3156,6 +3162,34 @@ func setRoutes(snapshot func() hardware.Snapshot) http.Handler {
 	return r
 }
 
+// localWrites admits local administration when the server runs without auth.
+func localWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		readOnly := r.Method == http.MethodGet || r.Method == http.MethodHead
+		sensitive := r.URL.Path == "/api/backup" ||
+			(strings.HasPrefix(r.URL.Path, "/api/media/") && r.URL.Path != "/api/media/playback")
+		if readOnly && !sensitive {
+			next.ServeHTTP(w, r)
+			return
+		}
+		peer, _, err := net.SplitHostPort(r.RemoteAddr)
+		host := r.Host
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			host = name
+		}
+		host = strings.Trim(host, "[]")
+		localHost := strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+		origin := r.Header.Get("Origin")
+		fromLocalPage := origin == "" || origin == "http://"+r.Host
+		if err != nil || !net.ParseIP(peer).IsLoopback() || !localHost || !fromLocalPage {
+			resp := &Response{Code: http.StatusForbidden, Message: "Changes require authentication or a local connection"}
+			resp.Send(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Init will start a new web server used for metrics and fan control
 func Init() {
 	headers = []Header{
@@ -3189,7 +3223,7 @@ func Init() {
 				config.GetConfig().ListenAddress,
 				config.GetConfig().ListenPort,
 			),
-			Handler: routes,
+			Handler: localWrites(routes),
 		}
 		scheme := "http"
 
