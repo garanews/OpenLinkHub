@@ -351,3 +351,73 @@ func TestStorageAndCache(t *testing.T) {
 		t.Fatal("HTTP readers must keep cached storage until the storage poll")
 	}
 }
+
+func TestCPUUtilizationByPackage(t *testing.T) {
+	f := newFixture(t)
+	f.cpu(0, 0, "Socket A")
+	f.cpu(1, 0, "Socket A")
+	f.cpu(8, 2, "Socket B")
+	stat := filepath.Join(f.proc, "stat")
+	write(t, stat, "cpu 0 0 0 0 0 0 0 0\ncpu0 10 0 0 90 0 0 0 0 50 0\ncpu1 10 0 0 90 0 0 0 0 0 0\ncpu8 10 0 0 90 0 0 0 0 0 0\nintr 12\n", 0644)
+	before := f.cpuTimes(f.cpuTopology())
+	write(t, stat, "cpu 0 0 0 0 0 0 0 0\ncpu0 30 0 0 170 0 0 0 0 1000 0\ncpu1 70 0 0 130 0 0 0 0 0 0\ncpu8 10 0 0 190 0 0 0 0 0 0\nintr 12\n", 0644)
+	after := f.cpuTimes(f.cpuTopology())
+	value(t, cpuLoad(before[0], after[0]), 40.0)
+	value(t, cpuLoad(before[2], after[2]), 0.0)
+	if cpuLoad(nil, after[0]) != nil {
+		t.Fatal("first sample should omit CPU load")
+	}
+	delete(after[0], 1)
+	if cpuLoad(before[0], after[0]) != nil {
+		t.Fatal("socket with offline CPU should wait for a fresh baseline")
+	}
+	if cpuLoad(after[2], before[2]) != nil {
+		t.Fatal("counter reset must invalidate the sample")
+	}
+}
+
+func TestStorageTypeIdentifierAndMissingSensor(t *testing.T) {
+	f := newFixture(t)
+	nvme := filepath.Join(f.sys, "devices/pci0000:00/0000:07:00.0/nvme/nvme17")
+	hdd := filepath.Join(f.sys, "devices/pci0000:00/0000:01:00.0/host7/1:0:0:0")
+	sata := filepath.Join(f.sys, "devices/pci0000:00/0000:01:00.0/ata8/2:0:0:0")
+	for _, fixture := range []struct {
+		node, path, model, wwid, rotational string
+	}{
+		{"nvme17n1", nvme, "NVMe", "", "0"},
+		{"nvme17n2", nvme, "NVMe", "", "0"},
+		{"sda", hdd, "HDD", "naa.hdd", "1"},
+		{"sdb", sata, "SATA SSD", "naa.ssd", "0"},
+	} {
+		block := filepath.Join(f.sys, "block", fixture.node)
+		f.attrs(fixture.path, map[string]string{"model": fixture.model, "wwid": fixture.wwid})
+		f.attrs(block, map[string]string{"queue/rotational": fixture.rotational})
+		symlink(t, fixture.path, filepath.Join(block, "device"))
+	}
+	f.chip(nvme, "hwmon6", "nvme", map[string]string{"temp1_input": "32500"})
+	f.chip(hdd, "hwmon5", "drivetemp", map[string]string{"temp1_input": "34000"})
+
+	disks := f.storage(f.hwmon())
+	if len(disks) != 3 || disks[0].ID != "0000:07:00.0" || disks[0].Kind != "nvme" ||
+		disks[1].ID != "naa.hdd" || disks[1].Kind != "hdd" || disks[1].Driver != "drivetemp" ||
+		disks[2].ID != "naa.ssd" || disks[2].Kind != "sata-ssd" || disks[2].Celsius != nil {
+		t.Fatalf("unexpected inventory: %+v", disks)
+	}
+	value(t, disks[0].Celsius, 32.5)
+	value(t, disks[1].Celsius, 34.0)
+}
+
+func TestRAMPageCacheAndAvailability(t *testing.T) {
+	f := newFixture(t)
+	info := filepath.Join(f.proc, "meminfo")
+	write(t, info, "MemTotal: 1048576 kB\nMemAvailable: 786432 kB\nCached: 65536 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", 0644)
+	memory := f.ram()
+	if memory == nil || memory.TotalBytes != 1<<30 || memory.AvailableBytes != 3<<28 || memory.UsedBytes != 1<<28 {
+		t.Fatalf("unexpected memory values: %+v", memory)
+	}
+	value(t, memory.PageCacheBytes, uint64(64)<<20)
+	write(t, info, "MemTotal: 1024 kB\nMemAvailable: 512 kB\nCached: bad kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", 0644)
+	if memory := f.ram(); memory == nil || memory.PageCacheBytes != nil {
+		t.Fatalf("unavailable cache should not invalidate the other fields: %+v", memory)
+	}
+}

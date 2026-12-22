@@ -24,7 +24,7 @@ $ curl -X GET http://127.0.0.1:27003/api/ --silent | jq
 curl --silent http://127.0.0.1:27003/api/hardware | jq '.data'
 ```
 
-The snapshot contains `cpus`, `gpus` and `storage` arrays. See [hardware monitoring](../docs/hardware-monitoring.md#api) for units and optional fields.
+The snapshot contains `cpus`, `gpus` and `storage` arrays and a `ram` object when available. The read-only `GET /api/cooling` route supplies the Commander Duo channel status. [Hardware monitoring](../docs/hardware-monitoring.md#api) · [External sensor settings](../docs/external-sensor-fail-safe.md#api)
 
 ### Get CPU temp
 ```bash
