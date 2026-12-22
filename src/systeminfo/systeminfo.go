@@ -31,6 +31,7 @@ type MemoryUsage struct {
 	SwapTotal   uint64
 	SwapUsed    uint64
 	SwapPercent float64
+	Cached      *uint64 `json:",omitempty"`
 }
 
 type StorageUsage struct {
@@ -541,11 +542,11 @@ func GetMemoryUsage() (*MemoryUsage, error) {
 	}
 	defer file.Close()
 
-	return parseMemoryUsage(file)
+	return ParseMemoryUsage(file)
 }
 
-// parseMemoryUsage will calculate used memory excluding reclaimable memory.
-func parseMemoryUsage(reader io.Reader) (*MemoryUsage, error) {
+// ParseMemoryUsage calculates used memory excluding reclaimable memory.
+func ParseMemoryUsage(reader io.Reader) (*MemoryUsage, error) {
 	values := make(map[string]uint64)
 	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
@@ -556,6 +557,10 @@ func parseMemoryUsage(reader io.Reader) (*MemoryUsage, error) {
 
 		name := strings.TrimSuffix(fields[0], ":")
 		switch name {
+		case "Cached":
+			if value, err := strconv.ParseUint(fields[1], 10, 64); err == nil && value <= ^uint64(0)/1024 {
+				values[name] = value * 1024
+			}
 		case "MemTotal", "MemAvailable", "SwapTotal", "SwapFree":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil || value > ^uint64(0)/1024 {
@@ -585,6 +590,9 @@ func parseMemoryUsage(reader io.Reader) (*MemoryUsage, error) {
 		Used:      values["MemTotal"] - values["MemAvailable"],
 		SwapTotal: values["SwapTotal"],
 		SwapUsed:  values["SwapTotal"] - values["SwapFree"],
+	}
+	if cached, ok := values["Cached"]; ok {
+		data.Cached = &cached
 	}
 	data.UsedPercent = float64(data.Used) / float64(data.Total) * 100
 	if data.SwapTotal > 0 {

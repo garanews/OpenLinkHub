@@ -2,12 +2,12 @@
 package hardware
 
 import (
+	"OpenLinkHub/src/systeminfo"
 	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,6 +21,7 @@ const (
 
 type CPU struct {
 	PackageID         int      `json:"packageId"`
+	LoadPercent       *float64 `json:"loadPercent,omitempty"`
 	Model             string   `json:"model,omitempty"`
 	PackageCelsius    *float64 `json:"packageCelsius,omitempty"`
 	MaxCoreCelsius    *float64 `json:"maxCoreCelsius,omitempty"`
@@ -52,14 +53,23 @@ type GPU struct {
 type Storage struct {
 	ID      string   `json:"id"`
 	Model   string   `json:"model,omitempty"`
-	Driver  string   `json:"driver"`
+	Driver  string   `json:"driver,omitempty"`
+	Kind    string   `json:"kind,omitempty"`
 	Celsius *float64 `json:"celsius,omitempty"`
+}
+
+type RAM struct {
+	TotalBytes     uint64  `json:"totalBytes"`
+	UsedBytes      uint64  `json:"usedBytes"`
+	AvailableBytes uint64  `json:"availableBytes"`
+	PageCacheBytes *uint64 `json:"pageCacheBytes,omitempty"`
 }
 
 type Snapshot struct {
 	CPUs    []CPU     `json:"cpus"`
 	GPUs    []GPU     `json:"gpus"`
 	Storage []Storage `json:"storage"`
+	RAM     *RAM      `json:"ram,omitempty"`
 }
 
 type Options struct {
@@ -104,6 +114,7 @@ func (c collector) run(ctx context.Context, interval, diskInterval time.Duration
 
 	var diskSample time.Time
 	var disks []Storage
+	var cpuPrevious packageTimes
 	for ctx.Err() == nil {
 		now := time.Now()
 		chips := c.hwmon()
@@ -111,7 +122,15 @@ func (c collector) run(ctx context.Context, interval, diskInterval time.Duration
 			disks = c.storage(chips)
 			diskSample = now
 		}
-		snapshot := Snapshot{CPUs: c.cpus(chips), GPUs: c.gpus(ctx, chips), Storage: disks}
+		logical := c.cpuTopology()
+		cpus := c.cpus(chips, logical)
+		cpuCurrent := c.cpuTimes(logical)
+		for i := range cpus {
+			pkg := cpus[i].PackageID
+			cpus[i].LoadPercent = cpuLoad(cpuPrevious[pkg], cpuCurrent[pkg])
+		}
+		cpuPrevious = cpuCurrent
+		snapshot := Snapshot{CPUs: cpus, GPUs: c.gpus(ctx, chips), Storage: disks, RAM: c.ram()}
 		latest.Store(&snapshot)
 
 		select {
@@ -202,20 +221,15 @@ func keepMax(dst **float64, value float64) {
 	}
 }
 
-func (c collector) storage(chips []hwmon) []Storage {
-	disks := []Storage{}
-	for _, chip := range chips {
-		if chip.device == "" || (chip.name != "nvme" && chip.name != "drivetemp") {
-			continue
-		}
-		disk := Storage{
-			ID: strings.TrimPrefix(chip.device, c.sys+"/"), Model: read(chip.device, "model"), Driver: chip.name,
-		}
-		if read(chip.device, "power/runtime_status") != "suspended" {
-			disk.Celsius = temperature(chip.dir, "temp1_input")
-		}
-		disks = append(disks, disk)
+func (c collector) ram() *RAM {
+	file, err := os.Open(filepath.Join(c.proc, "meminfo"))
+	if err != nil {
+		return nil
 	}
-	sort.Slice(disks, func(i, j int) bool { return disks[i].ID < disks[j].ID })
-	return disks
+	defer file.Close()
+	memory, err := systeminfo.ParseMemoryUsage(file)
+	if err != nil {
+		return nil
+	}
+	return &RAM{TotalBytes: memory.Total, UsedBytes: memory.Used, AvailableBytes: memory.Available, PageCacheBytes: memory.Cached}
 }

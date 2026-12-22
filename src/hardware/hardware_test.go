@@ -104,7 +104,7 @@ func TestIntelPackages(t *testing.T) {
 						"temp4_input": fmt.Sprint(39000 + 1000*i), "temp4_label": "Core 3",
 					})
 			}
-			cpus := f.cpus(f.hwmon())
+			cpus := f.cpus(f.hwmon(), f.cpuTopology())
 			if len(cpus) != sockets {
 				t.Fatalf("got %v", cpus)
 			}
@@ -140,7 +140,7 @@ func TestK10tempSocketAssociationAndSemantics(t *testing.T) {
 	f.attrs(ambiguous, map[string]string{"local_cpulist": "0,8-9"})
 	f.chip(ambiguous, "hwmon5", "k10temp", map[string]string{"temp2_label": "Tdie", "temp2_input": "91000"})
 
-	cpus := f.cpus(f.hwmon())
+	cpus := f.cpus(f.hwmon(), f.cpuTopology())
 	if len(cpus) != 2 || cpus[0].PackageID != 0 || cpus[1].PackageID != 2 {
 		t.Fatalf("bad packages: %+v", cpus)
 	}
@@ -156,14 +156,14 @@ func TestK10tempSocketAssociationAndSemantics(t *testing.T) {
 func TestCPUWithoutTemperatureAndConfiguredSensor(t *testing.T) {
 	f := newFixture(t)
 	f.cpu(0, 0, "CPU with no coretemp")
-	cpus := f.cpus(nil)
+	cpus := f.cpus(nil, f.cpuTopology())
 	if len(cpus) != 1 || cpus[0].PackageCelsius != nil {
 		t.Fatalf("topology should be available without thermal sensors: %+v", cpus)
 	}
 	f.options = Options{CPUChip: "other", CPUFile: "temp3_input", CPUOffset: -1}
 	f.chip(filepath.Join(f.sys, "devices/platform", "other"), "hwmon2", "other",
 		map[string]string{"temp3_input": "1500"})
-	cpus = f.cpus(f.hwmon())
+	cpus = f.cpus(f.hwmon(), f.cpuTopology())
 	value(t, cpus[0].ConfiguredCelsius, 0.5)
 	if cpus[0].PackageCelsius != nil {
 		t.Fatal("configured sensor should not be presented as a package sensor")
@@ -334,11 +334,11 @@ func TestStorageAndCache(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if len(snapshot.CPUs) != 1 || len(snapshot.Storage) != 2 || snapshot.Storage[0].Model != "HDD" ||
-		snapshot.Storage[0].Celsius != nil || snapshot.Storage[1].Model != "SSD" {
+	if len(snapshot.CPUs) != 1 || len(snapshot.Storage) != 2 || snapshot.Storage[1].Model != "HDD" ||
+		snapshot.Storage[1].Celsius != nil || snapshot.Storage[0].Model != "SSD" {
 		t.Fatalf("bad storage snapshot: %+v", snapshot)
 	}
-	value(t, snapshot.Storage[1].Celsius, 30.9)
+	value(t, snapshot.Storage[0].Celsius, 30.9)
 	f.attrs(disk, map[string]string{"power/runtime_status": "active"})
 	workers.Go(func() {
 		for i := 0; i < 10; i++ {
@@ -346,8 +346,8 @@ func TestStorageAndCache(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	})
-	value(t, f.storage(f.hwmon())[0].Celsius, 33.3)
-	if Current().Storage[0].Celsius != nil {
+	value(t, f.storage(f.hwmon())[1].Celsius, 33.3)
+	if Current().Storage[1].Celsius != nil {
 		t.Fatal("HTTP readers must keep cached storage until the storage poll")
 	}
 }

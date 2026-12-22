@@ -49,8 +49,7 @@ func (c collector) cpuTopology() map[int]logicalCPU {
 	return logical
 }
 
-func (c collector) cpus(chips []hwmon) []CPU {
-	logical := c.cpuTopology()
+func (c collector) cpus(chips []hwmon, logical map[int]logicalCPU) []CPU {
 	packages := make(map[int]*CPU)
 	for _, index := range slices.Sorted(maps.Keys(logical)) {
 		cpu := logical[index]
