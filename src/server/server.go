@@ -2944,6 +2944,11 @@ func setRoutes(snapshot func() hardware.Snapshot) http.Handler {
 		resp := &Response{Code: http.StatusOK, Status: 1, Data: snapshot()}
 		resp.Send(w)
 	})
+	handleFunc(r, "/api/cooling", http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		resp := &Response{Code: http.StatusOK, Status: 1, Data: devices.GetCoolingTelemetry()}
+		resp.Send(w)
+	})
 	handleFunc(r, "/api/storageTemp", http.MethodGet, getStorageTemperature)
 	handleFunc(r, "/api/batteryStats", http.MethodGet, getBatteryStats)
 	handleFunc(r, "/api/devices/", http.MethodGet, getDevices)

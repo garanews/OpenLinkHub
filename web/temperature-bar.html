@@ -1,11 +1,13 @@
 {{ define "temperature-bar" }}
+{{ $showRam := and (eq .Page "index") .Dashboard.ShowRam }}
 {{ with .Dashboard }}
-{{ if or .ShowCpu .ShowGpu .ShowDisk }}
+{{ if or .ShowCpu .ShowGpu .ShowDisk $showRam }}
 <div id="hardware-telemetry" class="row g-4 mb-4 align-items-start"
-    data-celsius="{{ .Celsius }}"
+    data-celsius="{{ .Celsius }}" data-compact="{{ ne $.Page "index" }}"
     {{ if .ShowCpu }}data-cpu="{{ $.Lang "txtCpuTemperature" }}"{{ end }}
     {{ if .ShowGpu }}data-gpu="{{ $.Lang "txtGpuTemperature" }}"{{ end }}
-    {{ if .ShowDisk }}data-storage="{{ $.Lang "txtStorageTemperature" }}"{{ end }}>
+    {{ if .ShowDisk }}data-storage="{{ $.Lang "txtStorageTemperature" }}"{{ end }}
+    {{ if $showRam }}data-ram="{{ $.Lang "txtMemory" }}"{{ end }}>
 </div>
 {{ end }}
 {{ end }}

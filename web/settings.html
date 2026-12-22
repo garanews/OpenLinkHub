@@ -76,6 +76,14 @@
                                     </div>
 
                                     <div class="settings-row">
+                                        <span class="settings-label text-ellipsis">{{ or (.Lang "txtShowRamInDashboard") "Show RAM in Dashboard" }}</span>
+                                        <label class="system-toggle compact">
+                                            <input type="checkbox" id="checkbox-ram">
+                                            <span class="toggle-track"></span>
+                                        </label>
+                                    </div>
+
+                                    <div class="settings-row">
                                         <span class="settings-label text-ellipsis">{{ .Lang "txtShowDeviceLabels" }}</span>
                                         <label class="system-toggle compact">
                                             <input type="checkbox" id="checkbox-deviceLabels">

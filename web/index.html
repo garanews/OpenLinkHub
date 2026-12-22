@@ -19,6 +19,9 @@
             {{ template "temperature-bar" . }}
             {{ end }}
 
+            <div id="cooling-telemetry" class="row g-4 mb-4 align-items-start"
+                 data-celsius="{{ .Dashboard.Celsius }}" data-labels="{{ .Dashboard.ShowLabels }}"></div>
+
             <!-- Dashboard -->
             <div class="row align-items-start">
                 <!-- Device placeholder -->
@@ -71,8 +74,6 @@
 </div>
 <script src="/static/js/sidebar.js"></script>
 <script src="/static/js/index.js"></script>
-{{ if .Dashboard.TemperatureBar }}
 <script src="/static/js/temperature-bar.js"></script>
-{{ end }}
 </body>
 </html>

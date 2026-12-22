@@ -1,0 +1,33 @@
+{{ define "external-temperature-settings" }}
+<form class="external-sensor-settings" data-profile="{{ .Name }}" data-celsius="{{ .Web.Dashboard.Celsius }}">
+    <div class="settings-row">
+        <span class="settings-label">Sensor status</span>
+        <span class="meta-value sentence-text" data-external-state>N/D</span>
+    </div>
+    <div class="settings-row">
+        <span class="settings-label">Last valid reading</span>
+        <span class="meta-value sentence-text text-nowrap" data-external-last>N/D</span>
+    </div>
+    <div class="settings-row">
+        <span class="settings-label">Fail-safe</span>
+        <span class="meta-value sentence-text" data-external-failsafe>N/D</span>
+    </div>
+    <label class="settings-row d-block">
+        <span class="settings-label">Timeout (ms)</span>
+        <span class="system-input compact text-input mt-2">
+            <input name="externalTimeoutMillis" type="number" step="1" min="100" max="10000"
+                   value="{{ .Profile.ExternalTimeout }}" required>
+        </span>
+    </label>
+    <label class="settings-row d-block">
+        <span class="settings-label">Emergency PWM (%)</span>
+        <span class="system-input compact text-input mt-2">
+            <input name="emergencyPwm" type="number" step="1" min="20" max="100"
+                   value="{{ .Profile.EmergencyDuty }}" required>
+        </span>
+    </label>
+    <div class="settings-row">
+        <button class="system-button btn-secondary" type="submit">{{ .Web.Lang "txtSave" }}</button>
+    </div>
+</form>
+{{ end }}

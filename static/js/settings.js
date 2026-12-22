@@ -338,6 +338,7 @@ $(document).ready(function () {
     const checkboxCpu = $('#checkbox-cpu');
     const checkboxGpu = $('#checkbox-gpu');
     const checkboxStorage = $('#checkbox-storage');
+    const checkboxRam = $('#checkbox-ram');
     const checkboxDevices = $('#checkbox-devices');
     const checkboxDeviceLabels = $('#checkbox-deviceLabels');
     const checkboxCelsius = $('#checkbox-celsius');
@@ -363,6 +364,7 @@ $(document).ready(function () {
                     if (response.dashboard.showDisk === true) {
                         checkboxStorage.attr('Checked','Checked');
                     }
+                    checkboxRam.prop('checked', response.dashboard.showRam === true);
                     if (response.dashboard.showDevices === true) {
                         checkboxDevices.attr('Checked','Checked');
                     }
@@ -407,6 +409,7 @@ $(document).ready(function () {
             pf["showCpu"] = v_checkboxCpu;
             pf["showGpu"] = v_checkboxGpu;
             pf["showDisk"] = v_checkboxStorage;
+            pf["showRam"] = checkboxRam.is(":checked");
             pf["showDevices"] = v_checkboxDevices;
             pf["showLabels"] = v_checkboxDeviceLabels;
             pf["celsius"] = v_checkboxCelsius;

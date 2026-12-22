@@ -20,6 +20,7 @@ type Dashboard struct {
 	ShowCpu              bool           `json:"showCpu"`
 	ShowDisk             bool           `json:"showDisk"`
 	ShowGpu              bool           `json:"showGpu"`
+	ShowRam              bool           `json:"showRam"`
 	ShowDevices          bool           `json:"showDevices"`
 	VerticalUi           bool           `json:"verticalUi"`
 	Celsius              bool           `json:"celsius"`
@@ -49,6 +50,7 @@ var (
 	upgrade   = map[string]any{
 		"showCpu":              true,
 		"showGpu":              true,
+		"showRam":              true,
 		"showDisk":             true,
 		"celsius":              true,
 		"showLabels":           true,
@@ -106,6 +108,7 @@ func upgradeFile() {
 			ShowCpu:              true,
 			ShowDisk:             true,
 			ShowGpu:              true,
+			ShowRam:              true,
 			ShowDevices:          false,
 			VerticalUi:           false,
 			Celsius:              true,

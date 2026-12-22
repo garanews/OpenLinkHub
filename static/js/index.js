@@ -197,6 +197,9 @@ $(document).ready(function () {
                 if (device.volts) {
                     cssClass = "col-md-3";
                 }
+                // Commander Duo fan channels already appear in the live cooling cards.
+                if (dev.device.Template === "cduo.html" && device.HasSpeed) return;
+
                 const label = showLabels && device?.label
                     ? device?.label
                     : "";

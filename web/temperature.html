@@ -224,6 +224,10 @@
                                     <span class="settings-label">{{ $value.SensorString }}</span>
                                 </div>
 
+                                {{ if and (eq $value.Sensor 7) (not $value.Internal) }}
+                                {{ template "external-temperature-settings" ($root.Dict "Name" $key "Profile" $value "Web" $root) }}
+                                {{ end }}
+
                                 <!-- Zero RPM -->
                                 <div class="settings-row">
                                     <span class="settings-label text-ellipsis">{{ $root.Lang "txtZeroRpm" }}</span>

@@ -72,17 +72,18 @@ func TestHardwareVisibilityTemplate(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		dashboard dashboard.Dashboard
+		page      string
 		visible   []string
 	}{
-		{"all", dashboard.Dashboard{ShowCpu: true, ShowGpu: true, ShowDisk: true, Celsius: true},
-			[]string{"data-cpu", "data-gpu", "data-storage", `data-celsius="true"`}},
-		{"only GPU", dashboard.Dashboard{ShowGpu: true}, []string{"data-gpu", `data-celsius="false"`}},
-		{"only disks", dashboard.Dashboard{ShowDisk: true}, []string{"data-storage", `data-celsius="false"`}},
-		{"none", dashboard.Dashboard{}, nil},
+		{"all", dashboard.Dashboard{ShowCpu: true, ShowGpu: true, ShowDisk: true, ShowRam: true, Celsius: true}, "index",
+			[]string{"data-cpu", "data-gpu", "data-storage", "data-ram", `data-celsius="true"`, `data-compact="false"`}},
+		{"only GPU", dashboard.Dashboard{ShowGpu: true}, "index", []string{"data-gpu", `data-celsius="false"`, `data-compact="false"`}},
+		{"disk overview", dashboard.Dashboard{ShowDisk: true, ShowRam: true}, "temperature", []string{"data-storage", `data-celsius="false"`, `data-compact="true"`}},
+		{"none", dashboard.Dashboard{}, "index", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var output bytes.Buffer
-			if err := tpl.ExecuteTemplate(&output, "temperature-bar", templates.Web{Dashboard: test.dashboard}); err != nil {
+			if err := tpl.ExecuteTemplate(&output, "temperature-bar", templates.Web{Dashboard: test.dashboard, Page: test.page}); err != nil {
 				t.Fatal(err)
 			}
 			html := strings.TrimSpace(output.String())

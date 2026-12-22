@@ -3682,6 +3682,7 @@ func ProcessDashboardSettingsChange(r *http.Request) *Payload {
 		ShowCPU  *bool `json:"showCpu"`
 		ShowGPU  *bool `json:"showGpu"`
 		ShowDisk *bool `json:"showDisk"`
+		ShowRAM  *bool `json:"showRam"`
 	}
 	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
@@ -3718,6 +3719,9 @@ func ProcessDashboardSettingsChange(r *http.Request) *Payload {
 	}
 	if req.ShowDisk != nil {
 		dash.ShowDisk = *req.ShowDisk
+	}
+	if req.ShowRAM != nil {
+		dash.ShowRam = *req.ShowRAM
 	}
 	dash.Celsius = req.Celsius
 	dash.TemperatureBar = req.TemperatureBar

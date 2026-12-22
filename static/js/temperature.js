@@ -717,3 +717,67 @@ $('.zeroRpmToggle').on('click', function () {
         modal.data('bs.modal', null);
     })
 });
+$(document).ready(function () {
+    const forms = [...document.querySelectorAll(".external-sensor-settings")];
+    if (forms.length === 0) return;
+
+    const states = {ok: "OK", idle: "Idle", pending: "Waiting for reading", error: "Error"};
+    const number = new Intl.NumberFormat(undefined, {minimumFractionDigits: 1, maximumFractionDigits: 1});
+
+    for (const form of forms) {
+        form.addEventListener("click", event => event.stopPropagation());
+        form.addEventListener("submit", async event => {
+            event.preventDefault();
+            const button = form.querySelector('button[type="submit"]');
+            const fields = new FormData(form);
+            button.disabled = true;
+            try {
+                const response = await fetch("/api/temperatures/externalSettings", {
+                    method: "PUT",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({
+                        profile: form.dataset.profile,
+                        externalTimeoutMillis: Number(fields.get("externalTimeoutMillis")),
+                        emergencyPwm: Number(fields.get("emergencyPwm"))
+                    })
+                });
+                const result = await response.json();
+                if (result.status === 1) toast.success(i18n.t("txtSpeedProfileUpdated", "Profile updated"));
+                else toast.warning(result.message);
+            } catch {
+                toast.warning(i18n.t("txtSpeedProfileNotUpdated", "Unable to update profile"));
+            } finally {
+                button.disabled = false;
+            }
+        });
+    }
+
+    async function refresh() {
+        await Promise.all(forms.map(async form => {
+            const state = form.querySelector("[data-external-state]");
+            const last = form.querySelector("[data-external-last]");
+            const failsafe = form.querySelector("[data-external-failsafe]");
+            try {
+                const response = await fetch(
+                    "/api/temperatures/externalStatus/" + encodeURIComponent(form.dataset.profile), {cache: "no-store"}
+                );
+                if (!response.ok) throw new Error("Status unavailable");
+                const {data} = await response.json();
+                state.textContent = states[data.state] ?? "N/D";
+                state.title = data.failure ?? "";
+                failsafe.textContent = data.state === "idle" ? "N/D" : (data.failSafe ? "Active" : "Inactive");
+                const celsius = form.dataset.celsius === "true";
+                const value = data.lastValidCelsius;
+                last.textContent = value == null ? "N/D" :
+                    `${number.format(celsius ? value : value * 9 / 5 + 32)} °${celsius ? "C" : "F"}`;
+                last.title = data.lastValidAt ? new Date(data.lastValidAt).toLocaleString() : "";
+            } catch {
+                state.textContent = last.textContent = failsafe.textContent = "N/D";
+                state.title = last.title = "";
+            }
+        }));
+        setTimeout(refresh, 5000);
+    }
+
+    refresh();
+});
