@@ -18,6 +18,14 @@ $ curl -X GET http://127.0.0.1:27003/api/ --silent | jq
   }
 }
 ```
+### Get per-device hardware telemetry
+
+```bash
+curl --silent http://127.0.0.1:27003/api/hardware | jq '.data'
+```
+
+The snapshot contains `cpus`, `gpus` and `storage` arrays. See [hardware monitoring](../docs/hardware-monitoring.md#api) for units and optional fields.
+
 ### Get CPU temp
 ```bash
 $ curl -X GET http://127.0.0.1:27003/api/cpuTemp --silent | jq
