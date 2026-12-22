@@ -3011,7 +3011,7 @@ func (d *Device) setSpeed(data map[int]byte, mode uint8) {
 			for {
 				m++
 				response = d.write(modeSetSpeed, dataTypeSetSpeed, buffer, 2, "setSpeed")
-				if response[2] == 0x00 || m > 20 {
+				if len(response) <= 2 || response[2] == 0x00 || m > 20 {
 					break
 				}
 				time.Sleep(100 * time.Millisecond)
@@ -3129,14 +3129,18 @@ func (d *Device) updateDeviceSpeed() {
 							}
 						}
 					case temperatures.SensorTypeExternalExecutable:
-						{
-							temp = temperatures.GetExternalBinaryTemperature(profiles.Device)
-							if temp == 0 {
-								if d.Debug {
-									logger.Log(logger.Fields{"temperature": temp, "serial": d.Serial, "binary": profiles.Device}).Warn("Unable to get temperature from binary.")
-								}
+						reading := profiles.PollExternalSensor()
+						if reading.FailSafe {
+							delete(tmp, device.ChannelId)
+							duty := profiles.EmergencyDuty()
+							if device.ContainsPump {
+								duty = max(duty, 50)
 							}
+							channelSpeeds[device.ChannelId] = duty
+							d.setSpeed(channelSpeeds, 0)
+							continue
 						}
+						temp = profiles.ExternalCurveTemperature(*reading.LastValidCelsius, config.GetConfig().GraphProfiles)
 					case temperatures.SensorTypeMultiGPU:
 						{
 							temp = temperatures.GetGpuTemperatureIndex(int(profiles.GPUIndex))

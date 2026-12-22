@@ -66,19 +66,21 @@ type Temperatures struct {
 }
 
 type TemperatureProfileData struct {
-	Sensor             uint8                `json:"sensor"`
-	ZeroRpm            bool                 `json:"zeroRpm"`
-	Profiles           []TemperatureProfile `json:"profiles"`
-	Points             map[uint8][]Point    `json:"points"`
-	Device             string               `json:"device"`
-	HwmonDevice        string               `json:"hwmonDevice"`
-	TemperatureInputId string               `json:"temperatureInputId"`
-	ChannelId          int                  `json:"channelId"`
-	Linear             bool                 `json:"linear"`
-	GPUIndex           uint8                `json:"gpuIndex"`
-	SensorString       string               `json:"sensorString"`
-	Hidden             bool
-	Internal           bool
+	Sensor                uint8                `json:"sensor"`
+	ZeroRpm               bool                 `json:"zeroRpm"`
+	Profiles              []TemperatureProfile `json:"profiles"`
+	Points                map[uint8][]Point    `json:"points"`
+	Device                string               `json:"device"`
+	HwmonDevice           string               `json:"hwmonDevice"`
+	TemperatureInputId    string               `json:"temperatureInputId"`
+	ChannelId             int                  `json:"channelId"`
+	Linear                bool                 `json:"linear"`
+	GPUIndex              uint8                `json:"gpuIndex"`
+	SensorString          string               `json:"sensorString"`
+	ExternalTimeoutMillis int                  `json:"externalTimeoutMillis,omitempty"`
+	EmergencyPWM          int                  `json:"emergencyPwm,omitempty"`
+	Hidden                bool
+	Internal              bool
 }
 
 type StorageTemperatures struct {
@@ -1066,24 +1068,6 @@ func GetHwMonTemperature(hwmonDevice string) float32 {
 		return 0
 	}
 	return float32(math.Round(float64(tempMilliC)/10.0) / 100.0)
-}
-
-// GetExternalBinaryTemperature will return temperature of external binary
-func GetExternalBinaryTemperature(filePath string) float32 {
-	cmd := exec.Command(filePath)
-	output, err := cmd.Output()
-	if err != nil {
-		return 0
-	}
-
-	temp := strings.TrimSpace(string(output))
-	tempFloat, err := strconv.ParseFloat(temp, 64)
-	if err != nil {
-		logger.Log(logger.Fields{"file": filePath, "error": err}).Error("Unable to parse binary temperature output")
-		return 0
-	}
-
-	return float32(math.Round(tempFloat*100) / 100)
 }
 
 // Interpolate will perform linear interpolation

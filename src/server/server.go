@@ -434,6 +434,41 @@ func getTemperature(w http.ResponseWriter, r *http.Request) {
 	resp.Send(w)
 }
 
+// getExternalSensorStatus serves the cached state of an external profile.
+func getExternalSensorStatus(w http.ResponseWriter, r *http.Request) {
+	name, valid := getVar("/api/temperatures/externalStatus/", r)
+	if valid {
+		profile := temperatures.GetTemperatureProfile(name)
+		if profile != nil && profile.Sensor == temperatures.SensorTypeExternalExecutable {
+			resp := &Response{Code: http.StatusOK, Status: 1, Data: profile.ExternalSensorStatus()}
+			resp.Send(w)
+			return
+		}
+	}
+	resp := &Response{Code: http.StatusNotFound, Message: "External executable profile not found"}
+	resp.Send(w)
+}
+
+func updateExternalSensorSettings(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Profile       string `json:"profile"`
+		TimeoutMillis int    `json:"externalTimeoutMillis"`
+		EmergencyPWM  int    `json:"emergencyPwm"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil {
+		resp := &Response{Code: http.StatusBadRequest, Message: "Invalid external sensor settings"}
+		resp.Send(w)
+		return
+	}
+	if err := temperatures.UpdateExternalProfile(input.Profile, input.TimeoutMillis, input.EmergencyPWM); err != nil {
+		resp := &Response{Code: http.StatusBadRequest, Message: err.Error()}
+		resp.Send(w)
+		return
+	}
+	resp := &Response{Code: http.StatusOK, Status: 1}
+	resp.Send(w)
+}
+
 // getTemperatureGraph returns response for temperature graph
 func getTemperatureGraph(w http.ResponseWriter, r *http.Request) {
 	resp := &Response{}
@@ -2919,6 +2954,7 @@ func setRoutes(snapshot func() hardware.Snapshot) http.Handler {
 	handleFunc(r, "/api/color/override/", http.MethodGet, getCommanderDuoOverride)
 	handleFunc(r, "/api/temperatures/", http.MethodGet, getTemperature)
 	handleFunc(r, "/api/temperatures/graph/", http.MethodGet, getTemperatureGraph)
+	handleFunc(r, "/api/temperatures/externalStatus/", http.MethodGet, getExternalSensorStatus)
 	handleFunc(r, "/api/temperatures/sensors/", http.MethodGet, getTemperatureSensors)
 	handleFunc(r, "/api/temperatureSources", http.MethodGet, getTemperatureSources)
 	handleFunc(r, "/api/input/media", http.MethodGet, getMediaKeys)
@@ -3075,6 +3111,7 @@ func setRoutes(snapshot func() hardware.Snapshot) http.Handler {
 	// PUT
 	handleFunc(r, "/api/temperatures/update", http.MethodPut, updateTemperatureProfile)
 	handleFunc(r, "/api/temperatures/updateGraph", http.MethodPut, updateTemperatureProfileGraph)
+	handleFunc(r, "/api/temperatures/externalSettings", http.MethodPut, updateExternalSensorSettings)
 	handleFunc(r, "/api/lcd/modes", http.MethodPut, updateLcdProfile)
 	handleFunc(r, "/api/userProfile", http.MethodPut, saveUserProfile)
 	handleFunc(r, "/api/keyboard/profile/new", http.MethodPut, saveDeviceProfile)

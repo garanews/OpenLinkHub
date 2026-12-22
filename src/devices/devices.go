@@ -146,6 +146,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"sync"
 )
@@ -193,9 +194,15 @@ func Stop() {
 	// Stop all cluster operations
 	cls.Stop()
 
+	mutex.Lock()
+	serials := make([]string, 0, len(devices))
 	for _, device := range devices {
-		CallDeviceMethod(device.Serial, "Stop")
-		delete(devices, device.Serial)
+		serials = append(serials, device.Serial)
+	}
+	mutex.Unlock()
+	for _, serial := range serials {
+		CallDeviceMethod(serial, "Stop")
+		deleteDevice(serial)
 	}
 	err := hid.Exit()
 	if err != nil {
@@ -970,4 +977,35 @@ func initializeDevice(productId uint16, key, productPath string) {
 			}(vendorId, productId, key, productPath, callback.DeviceRegisterEx)
 		}
 	}
+}
+
+// CoolingController contains measured and requested readings for one controller.
+type CoolingController struct {
+	Serial   string                `json:"serial"`
+	Product  string                `json:"product"`
+	Channels []cduo.CoolingChannel `json:"channels"`
+}
+
+// GetCoolingTelemetry takes a copy of controller references before reading
+// their cached state, so USB removal can continue while serving a request.
+func GetCoolingTelemetry() []CoolingController {
+	mutex.Lock()
+	snapshot := make([]*common.Device, 0, len(devices))
+	for _, device := range devices {
+		snapshot = append(snapshot, device)
+	}
+	mutex.Unlock()
+
+	result := []CoolingController{}
+	for _, device := range snapshot {
+		if controller, ok := device.Instance.(interface{ CoolingTelemetry() []cduo.CoolingChannel }); ok {
+			if channels := controller.CoolingTelemetry(); len(channels) > 0 {
+				result = append(result, CoolingController{
+					Serial: device.Serial, Product: device.Product, Channels: channels,
+				})
+			}
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Serial < result[j].Serial })
+	return result
 }

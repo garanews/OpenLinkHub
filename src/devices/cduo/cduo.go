@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sstallion/go-hid"
@@ -230,6 +231,10 @@ type Device struct {
 	internalLedDevices map[int]*LedChannel
 	Exit               bool
 	deviceLock         sync.Mutex
+	coolingMu          sync.RWMutex
+	cooling            map[int]CoolingChannel
+	resetSpeed         atomic.Bool
+	coolingOnline      atomic.Bool
 	RGBModes           []string
 	queue              chan []byte
 	instance           *common.Device
@@ -333,6 +338,7 @@ func (d *Device) GetRgbProfiles() interface{} {
 
 // Stop will stop all device operations and switch a device back to hardware mode
 func (d *Device) Stop() {
+	d.coolingOnline.Store(false)
 	d.Exit = true
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device...")
 	if d.activeRgb != nil {
@@ -370,6 +376,7 @@ func (d *Device) Stop() {
 
 // StopDirty will stop device in a dirty way
 func (d *Device) StopDirty() uint8 {
+	d.coolingOnline.Store(false)
 	d.Exit = true
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device (dirty)...")
 	if d.activeRgb != nil {
@@ -1199,7 +1206,7 @@ func (d *Device) getDeviceData() {
 
 	// Channels
 	channels := d.read(modeGetFans, "getDeviceData")
-	if channels == nil {
+	if len(channels) < 6 {
 		return
 	}
 	var m = 0
@@ -1211,7 +1218,7 @@ func (d *Device) getDeviceData() {
 	// Speed
 	response := d.read(modeGetSpeeds, "getDeviceData")
 
-	if response == nil {
+	if len(response) < 6 {
 		return
 	}
 	amount := d.getChannelAmount(channels)
@@ -1234,10 +1241,15 @@ func (d *Device) getDeviceData() {
 		if status == 0x03 {
 			if _, ok := d.Devices[m]; ok {
 				rpm := int16(binary.LittleEndian.Uint16(currentSensor))
-				if rpm > 0 {
+				if rpm >= 0 {
 					d.Devices[m].Rpm = rpm
+					d.recordRPM(m, &rpm)
+				} else {
+					d.recordRPM(m, nil)
 				}
 			}
+		} else {
+			d.recordRPM(m, nil)
 		}
 		m++
 	}
@@ -1386,6 +1398,7 @@ func (d *Device) UpdateSpeedProfile(channelId int, profile string) uint8 {
 		}
 	}
 
+	d.syncCoolingProfiles()
 	// Save to profile
 	d.saveDeviceProfile()
 	return 1
@@ -1426,20 +1439,21 @@ func (d *Device) UpdateSpeedProfileBulk(channelIds []int, profile string) uint8 
 		}
 	}
 
+	for _, channelID := range channelIds {
+		if _, ok := d.Devices[channelID]; !ok {
+			return 0
+		}
+	}
 	if len(channelIds) > 0 {
 		d.DeviceProfile.MultiProfile = profile
 		for _, channelId := range channelIds {
-			if _, ok := d.Devices[channelId]; ok {
-				// Update channel with new profile
-				d.Devices[channelId].Profile = profile
-			} else {
-				return 0
-			}
+			d.Devices[channelId].Profile = profile
 		}
 	} else {
 		return 0
 	}
 
+	d.syncCoolingProfiles()
 	d.saveDeviceProfile()
 	return 1
 }
@@ -1458,6 +1472,7 @@ func (d *Device) ResetSpeedProfiles(profile string) {
 	}
 
 	if i > 0 {
+		d.syncCoolingProfiles()
 		d.saveDeviceProfile()
 	}
 }
@@ -2178,6 +2193,13 @@ func (d *Device) getDevices() int {
 	}
 
 	d.Devices = devices
+	d.cooling = make(map[int]CoolingChannel)
+	for channelID, device := range devices {
+		if device.HasSpeed {
+			d.cooling[channelID] = CoolingChannel{ChannelID: channelID, Name: device.Name, Label: device.Label, Profile: device.Profile}
+		}
+	}
+	d.coolingOnline.Store(true)
 	return len(devices)
 }
 
@@ -2390,50 +2412,26 @@ func (d *Device) saveDeviceProfile() {
 }
 
 // setSpeed will generate a speed buffer and send it to a device
-func (d *Device) setSpeed(data map[int]byte, mode uint8) {
-	if d.Exit {
-		return
+func (d *Device) setSpeed(data map[int]byte, mode uint8) bool {
+	if d.Exit || len(data) == 0 {
+		return false
 	}
-
-	buffer := make([]byte, len(data)*4+1)
-	buffer[0] = byte(len(data))
-	i := 1
-
-	keys := make([]int, 0)
-
-	for k := range data {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-	for _, k := range keys {
-		buffer[i] = byte(k)
-		buffer[i+1] = mode
-		buffer[i+2] = data[k]
-		i += 4
-	}
-
-	response := d.write(modeSetSpeed, dataTypeSetSpeed, buffer, 2, "setSpeed")
-	if len(response) >= 4 {
-		if response[2] != 0x00 {
-			m := 0
-			for {
-				m++
-				response = d.write(modeSetSpeed, dataTypeSetSpeed, buffer, 2, "setSpeed")
-				if response[2] == 0x00 || m > 20 {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-		}
-	}
+	d.recordCommand(data, nil)
+	accepted := sendSpeedPacket(data, mode, func(packet []byte) []byte {
+		return d.write(modeSetSpeed, dataTypeSetSpeed, packet, 2, "setSpeed")
+	}, func() { time.Sleep(100 * time.Millisecond) })
+	d.recordCommand(data, &accepted)
+	return accepted
 }
 
 // updateDeviceSpeed will update device speed based on a temperature reading
 func (d *Device) updateDeviceSpeed() {
-	d.timerSpeed = time.NewTicker(time.Duration(temperaturePullingInterval) * time.Millisecond)
+	ticker := time.NewTicker(time.Duration(temperaturePullingInterval) * time.Millisecond)
+	d.timerSpeed = ticker
 	go func() {
 		tmp := make(map[int]string)
 		channelSpeeds := map[int]byte{}
+		var retry bool
 
 		for _, device := range d.Devices {
 			if device.IsTemperatureProbe {
@@ -2441,16 +2439,30 @@ func (d *Device) updateDeviceSpeed() {
 			}
 			channelSpeeds[device.ChannelId] = byte(defaultSpeedValue)
 		}
+		defer ticker.Stop()
+		initialTick := make(chan time.Time, 1)
+		initialTick <- time.Now()
+		var ticks <-chan time.Time = initialTick
 		for {
 			select {
-			case <-d.timerSpeed.C:
-				var temp float32 = 0
+			case <-ticks:
+				ticks = ticker.C
+				if d.resetSpeed.Swap(false) {
+					clear(tmp)
+				}
+				changed := false
+				var samples map[string]temperatures.ExternalReading
 				for _, device := range d.Devices {
-					if device.HasTemps {
+					if !device.HasSpeed || device.HasTemps {
 						continue // Temperature probes
 					}
 
-					profiles := temperatures.GetTemperatureProfile(device.Profile)
+					var temp float32
+					var external *temperatures.ExternalReading
+					d.coolingMu.RLock()
+					profileName := d.cooling[device.ChannelId].Profile
+					d.coolingMu.RUnlock()
+					profiles := temperatures.GetTemperatureProfile(profileName)
 					if profiles == nil {
 						profiles = temperatures.GetTemperatureProfile("Normal")
 					}
@@ -2535,12 +2547,27 @@ func (d *Device) updateDeviceSpeed() {
 							}
 						}
 					case temperatures.SensorTypeExternalExecutable:
-						{
-							temp = temperatures.GetExternalBinaryTemperature(profiles.Device)
-							if temp == 0 {
-								logger.Log(logger.Fields{"temperature": temp, "serial": d.Serial, "binary": profiles.Device}).Warn("Unable to get temperature from binary.")
+						reading, ok := samples[profileName]
+						if !ok {
+							reading = profiles.PollExternalSensor()
+							if samples == nil {
+								samples = make(map[string]temperatures.ExternalReading)
 							}
+							samples[profileName] = reading
 						}
+						external = &reading
+						if reading.FailSafe {
+							delete(tmp, device.ChannelId)
+							duty := profiles.EmergencyDuty()
+							if device.ContainsPump {
+								duty = max(duty, 50)
+							}
+							channelSpeeds[device.ChannelId] = duty
+							d.recordControl(device.ChannelId, profileName, nil, external)
+							changed = true
+							continue
+						}
+						temp = profiles.ExternalCurveTemperature(*reading.LastValidCelsius, config.GetConfig().GraphProfiles)
 					case temperatures.SensorTypeMultiGPU:
 						{
 							temp = temperatures.GetGpuTemperatureIndex(int(profiles.GPUIndex))
@@ -2585,7 +2612,16 @@ func (d *Device) updateDeviceSpeed() {
 						}
 					}
 
-					// All temps failed, default to 50
+					var reference *float32
+					if external != nil {
+						reference = external.LastValidCelsius
+					} else if temp != 0 {
+						value := temp
+						reference = &value
+					}
+					d.recordControl(device.ChannelId, profileName, reference, external)
+
+					// Preserve the legacy fallback for other sensor types.
 					if temp == 0 {
 						temp = 50
 					}
@@ -2618,7 +2654,7 @@ func (d *Device) updateDeviceSpeed() {
 							fans = 100
 						}
 
-						cp := fmt.Sprintf("%s-%d-%f-%d-%d", device.Profile, device.ChannelId, temp, pump, fans)
+						cp := fmt.Sprintf("%s-%d-%f-%d-%d", profileName, device.ChannelId, temp, pump, fans)
 						if ok := tmp[device.ChannelId]; ok != cp {
 							tmp[device.ChannelId] = cp
 							if device.ContainsPump {
@@ -2626,7 +2662,7 @@ func (d *Device) updateDeviceSpeed() {
 							} else {
 								channelSpeeds[device.ChannelId] = byte(fans)
 							}
-							d.setSpeed(channelSpeeds, 0)
+							changed = true
 						}
 
 						if d.Debug {
@@ -2637,7 +2673,7 @@ func (d *Device) updateDeviceSpeed() {
 							profile := profiles.Profiles[i]
 							minimum := profile.Min + 0.1
 							if common.InBetween(temp, minimum, profile.Max) {
-								cp := fmt.Sprintf("%s-%d-%d-%d-%d", device.Profile, device.ChannelId, profile.Id, profile.Fans, profile.Pump)
+								cp := fmt.Sprintf("%s-%d-%d-%d-%d", profileName, device.ChannelId, profile.Id, profile.Fans, profile.Pump)
 								if ok := tmp[device.ChannelId]; ok != cp {
 									tmp[device.ChannelId] = cp
 
@@ -2663,14 +2699,16 @@ func (d *Device) updateDeviceSpeed() {
 									} else {
 										channelSpeeds[device.ChannelId] = byte(profile.Fans)
 									}
-									d.setSpeed(channelSpeeds, 0)
+									changed = true
 								}
 							}
 						}
 					}
 				}
+				if changed || retry {
+					retry = !d.setSpeed(channelSpeeds, 0)
+				}
 			case <-d.speedRefreshChan:
-				d.timerSpeed.Stop()
 				return
 			}
 		}
@@ -2708,6 +2746,7 @@ func (d *Device) UpdateDeviceLabel(channelId int, label string) uint8 {
 	}
 
 	d.Devices[channelId].Label = label
+	d.syncCoolingProfiles()
 	d.saveDeviceProfile()
 	return 1
 }
@@ -2846,10 +2885,8 @@ func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
 		d.saveDeviceProfile()
 		d.setDeviceColor()
 
-		if !config.GetConfig().Manual {
-			d.timerSpeed.Stop()
-			d.updateDeviceSpeed()
-		}
+		d.syncCoolingProfiles()
+		d.resetSpeed.Store(true)
 		return 1
 	}
 	return 0
@@ -3080,33 +3117,32 @@ func (d *Device) write(endpoint, bufferType, data []byte, extra int, caller stri
 	copy(buffer[headerWriteSize:headerWriteSize+len(bufferType)], bufferType)
 	copy(buffer[headerWriteSize+len(bufferType):], data)
 
-	bufferR := make([]byte, bufferSize)
 	if d.Exit {
-		return bufferR
+		return nil
 	}
 
 	_, err := d.transfer(cmdCloseEndpoint, endpoint, caller)
 	if err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to close endpoint")
-		return bufferR
+		return nil
 	}
 
 	_, err = d.transfer(cmdOpenEndpoint, endpoint, caller)
 	if err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to open endpoint")
-		return bufferR
+		return nil
 	}
 
-	bufferR, err = d.transfer(cmdWrite, buffer, caller)
+	bufferR, err := d.transfer(cmdWrite, buffer, caller)
 	if err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to write to endpoint")
-		return bufferR
+		return nil
 	}
 
 	_, err = d.transfer(cmdCloseEndpoint, endpoint, caller)
 	if err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial}).Error("Unable to close endpoint")
-		return bufferR
+		return nil
 	}
 
 	return bufferR
@@ -3145,9 +3181,13 @@ func (d *Device) transfer(endpoint, buffer []byte, caller string) ([]byte, error
 			return bufferR, err
 		}
 
-		if _, err := d.dev.Read(bufferR); err != nil {
+		n, err := d.dev.ReadWithTimeout(bufferR, time.Second)
+		if err != nil {
 			logger.Log(logger.Fields{"error": err, "serial": d.Serial, "caller": caller}).Error("Unable to read data from device")
-			return bufferR, err
+			return nil, err
+		}
+		if caller == "setSpeed" {
+			return bufferR[:n], nil
 		}
 	}
 	return bufferR, nil
