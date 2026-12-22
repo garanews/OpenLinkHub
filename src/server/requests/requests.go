@@ -3677,7 +3677,12 @@ func ProcessExternalHubCustomLedCount(r *http.Request) *Payload {
 
 // ProcessDashboardSettingsChange will process POST request from a client for dashboard settings change
 func ProcessDashboardSettingsChange(r *http.Request) *Payload {
-	req := &dashboard.Dashboard{}
+	var req struct {
+		dashboard.Dashboard
+		ShowCPU  *bool `json:"showCpu"`
+		ShowGPU  *bool `json:"showGpu"`
+		ShowDisk *bool `json:"showDisk"`
+	}
 	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		logger.Log(map[string]interface{}{"error": err}).Error("Unable to decode JSON")
@@ -3705,6 +3710,15 @@ func ProcessDashboardSettingsChange(r *http.Request) *Payload {
 	}
 
 	dash := dashboard.GetDashboard()
+	if req.ShowCPU != nil {
+		dash.ShowCpu = *req.ShowCPU
+	}
+	if req.ShowGPU != nil {
+		dash.ShowGpu = *req.ShowGPU
+	}
+	if req.ShowDisk != nil {
+		dash.ShowDisk = *req.ShowDisk
+	}
 	dash.Celsius = req.Celsius
 	dash.TemperatureBar = req.TemperatureBar
 	dash.AddDeviceToDashboard = req.AddDeviceToDashboard

@@ -47,6 +47,9 @@ var (
 	location  = ""
 	dashboard Dashboard
 	upgrade   = map[string]any{
+		"showCpu":              true,
+		"showGpu":              true,
+		"showDisk":             true,
 		"celsius":              true,
 		"showLabels":           true,
 		"showBattery":          false,

@@ -226,12 +226,25 @@ $(document).ready(function () {
                 }
 
                 if (device.HasSpeed) {
+                    const controller = $("<span>").text(dev.device.product ?? "").html();
                     html += `
+                                <div class="settings-row">
+                                    <span class="settings-label text-ellipsis">${controller}</span>
+                                </div>
                                 <div class="settings-row">
                                     <span class="settings-label text-ellipsis">${i18n.t('txtSpeed')}</span>
                                     <span class="meta-value" id="speed-${dev.device.serial}-${device.channelId}">${device.rpm} RPM</span>
                                 </div>
                             `;
+                    if (device.profile) {
+                        const profile = $("<span>").text(device.profile).html();
+                        html += `
+                                <div class="settings-row">
+                                    <span class="settings-label text-ellipsis">${i18n.t('txtProfile')}</span>
+                                    <span class="meta-value sentence-text" id="speed-profile-${dev.device.serial}-${device.channelId}">${profile}</span>
+                                </div>
+                            `;
+                    }
                 }
 
                 if (device.gpuTemperature > 0) {
@@ -375,7 +388,9 @@ $(document).ready(function () {
                                     $(elementWatts).html(device.watts + " W");
                                     $(elementAmps).html(device.amps + " A");
                                     $(elementVolts).html(device.volts + " V");
-                                    $(elementSpeedId).html(device.rpm + " RPM");
+                                    $(elementSpeedId).text(device.rpm + " RPM");
+                                    document.getElementById(`speed-profile-${serialId}-${device.channelId}`)
+                                        ?.replaceChildren(device.profile ?? "");
 
                                     $(elementTemperatureId).html(device.temperatureString);
                                     $(elementVrmTemperatureId).html(device.vrmTemperatureString);

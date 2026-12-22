@@ -49,8 +49,6 @@ type Web struct {
 	AudioSettings       interface{}
 	OutputDevices       interface{}
 	Displays            interface{}
-	CpuTemp             string
-	GpuTemp             string
 	Page                string
 	SystemService       bool
 	StorageTemp         []temperatures.StorageTemperatures

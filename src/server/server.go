@@ -16,6 +16,7 @@ import (
 	"OpenLinkHub/src/devices"
 	"OpenLinkHub/src/devices/lcd"
 	"OpenLinkHub/src/display"
+	"OpenLinkHub/src/hardware"
 	"OpenLinkHub/src/inputmanager"
 	"OpenLinkHub/src/language"
 	"OpenLinkHub/src/logger"
@@ -32,6 +33,7 @@ import (
 	"OpenLinkHub/src/temperatures"
 	"OpenLinkHub/src/templates"
 	"OpenLinkHub/src/version"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -2434,8 +2436,6 @@ func uiDeviceOverview(w http.ResponseWriter, r *http.Request) {
 	web.Macros = macro.GetProfiles()
 	web.Dashboard = dashboard.GetDashboard()
 
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	t := templates.GetTemplate()
 
 	for header := range headers {
@@ -2461,8 +2461,6 @@ func uiIndex(w http.ResponseWriter, _ *http.Request) {
 	web.Devices = deviceList
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Dashboard = dashboard.GetDashboard()
 	web.BatteryStats = stats.GetBatteryStats()
 	web.Page = "index"
@@ -2494,8 +2492,6 @@ func uiTemperatureOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "temperature"
 
 	t := templates.GetTemplate()
@@ -2531,8 +2527,6 @@ func uiTemperatureGraphOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "temperature"
 
 	t := templates.GetTemplate()
@@ -2560,8 +2554,6 @@ func uiRgbEditor(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "rgb"
 
 	t := templates.GetTemplate()
@@ -2589,8 +2581,6 @@ func uiRgbCluster(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "rgbCluster"
 
 	t := templates.GetTemplate()
@@ -2619,8 +2609,6 @@ func uiColorOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "colors"
 	t := templates.GetTemplate()
 
@@ -2649,8 +2637,6 @@ func uiMacrosOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "macros"
 
 	t := templates.GetTemplate()
@@ -2681,8 +2667,6 @@ func uiLcdOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Page = "lcd"
 
 	t := templates.GetTemplate()
@@ -2714,8 +2698,6 @@ func uiSettings(w http.ResponseWriter, _ *http.Request) {
 	web.Languages = language.GetLanguages()
 	web.LanguageCode = dashboard.GetDashboard().LanguageCode
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Displays = display.GetDisplays()
 	web.AudioSettings = audio.GetAudio()
 	web.OutputDevices = audio.GetSinks()
@@ -2781,8 +2763,6 @@ func uiXeneon(w http.ResponseWriter, _ *http.Request) {
 	web.Devices = deviceList
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.Dashboard = dashboard.GetDashboard()
 	web.BatteryStats = stats.GetBatteryStats()
 	web.Device = xeneon
@@ -2814,8 +2794,6 @@ func uiAppsOverview(w http.ResponseWriter, _ *http.Request) {
 	web.BuildInfo = version.GetBuildInfo()
 	web.SystemInfo = systeminfo.GetInfo()
 	web.Dashboard = dashboard.GetDashboard()
-	web.CpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetCpuTemperature())
-	web.GpuTemp = dashboard.GetDashboard().TemperatureToString(temperatures.GetGpuTemperature())
 	web.ApplicationProfiles = appmonitor.GetApplicationProfiles()
 	web.Applications = applications.GetAllApplications()
 	web.AppMonitor = config.GetConfig().AppMonitor
@@ -2912,7 +2890,7 @@ func handleFunc(mux *http.ServeMux, path, method string, handler func(w http.Res
 }
 
 // setRoutes will set up all routes
-func setRoutes() http.Handler {
+func setRoutes(snapshot func() hardware.Snapshot) http.Handler {
 	r := http.NewServeMux()
 	fs := http.FileServer(http.Dir("./static"))
 	r.Handle("/static/", http.StripPrefix("/static/", fs))
@@ -2926,6 +2904,11 @@ func setRoutes() http.Handler {
 	handleFunc(r, "/api/gpuTemps", http.MethodGet, getGpuTemperatures)
 	handleFunc(r, "/api/gpuTemp/clean", http.MethodGet, getGpuTemperatureClean)
 	handleFunc(r, "/api/gpuLoad", http.MethodGet, getGpuLoad)
+	handleFunc(r, "/api/hardware", http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		resp := &Response{Code: http.StatusOK, Status: 1, Data: snapshot()}
+		resp.Send(w)
+	})
 	handleFunc(r, "/api/storageTemp", http.MethodGet, getStorageTemperature)
 	handleFunc(r, "/api/batteryStats", http.MethodGet, getBatteryStats)
 	handleFunc(r, "/api/devices/", http.MethodGet, getDevices)
@@ -3149,14 +3132,22 @@ func Init() {
 	}
 
 	if config.GetConfig().ListenPort > 0 {
+		settings := config.GetConfig()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go hardware.Run(ctx, hardware.Options{
+			CPUChip: settings.CPUSensorChip, CPUFile: settings.CpuTempFile,
+			CPUOffset: settings.TemperatureOffset, UseNvidiaSMI: settings.DefaultNvidiaGPU != -1,
+		})
 		templates.Init()
+		routes := setRoutes(hardware.Current)
 		server = &http.Server{
 			Addr: fmt.Sprintf(
 				"%s:%v",
 				config.GetConfig().ListenAddress,
 				config.GetConfig().ListenPort,
 			),
-			Handler: setRoutes(),
+			Handler: routes,
 		}
 		scheme := "http"
 
@@ -3200,7 +3191,7 @@ func Init() {
 				return
 			}
 
-			server.Handler = authentication.Middleware(setRoutes())
+			server.Handler = authentication.Middleware(routes)
 			scheme = "https"
 		}
 
