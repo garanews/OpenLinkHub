@@ -190,9 +190,18 @@ var (
 )
 
 // Stop will stop all active devices
-func Stop() {
+func Stop() error {
+	// A request in native HID can hold the device registry lock. Cancel and
+	// drain Commander Duo before touching that lock or calling hid.Exit.
+	if err := cduo.StopAllHID(); err != nil {
+		logger.Log(logger.Fields{"error": err}).Error("Commander Duo HID shutdown failed")
+		return err
+	}
+
 	// Stop all cluster operations
-	cls.Stop()
+	if cls != nil {
+		cls.Stop()
+	}
 
 	mutex.Lock()
 	serials := make([]string, 0, len(devices))
@@ -208,16 +217,27 @@ func Stop() {
 	if err != nil {
 		logger.Log(logger.Fields{"error": err}).Error("Unable to exit HID interface")
 	}
+	return err
 }
 
-// StopDirty will stop the device without closing the file handles. Used when device is unplugged
+// StopDirty stops a device after unplug. Drivers own their handle teardown.
 func StopDirty(deviceId string, productId uint16) {
+	if productId == 3158 {
+		cduo.StopDisconnected(deviceId)
+		if config.GetConfig().EnableOpenRGBTargetServer {
+			openrgb.RemoveDeviceControllerBySerial(deviceId)
+		}
+		cluster.Get().RemoveDeviceControllerBySerial(deviceId)
+		return
+	}
+	mutex.Lock()
 	device, ok := devices[deviceId]
 	if !ok {
 		device, ok = devices[strconv.Itoa(int(productId))]
-		if !ok {
-			return
-		}
+	}
+	mutex.Unlock()
+	if !ok {
+		return
 	}
 
 	if config.GetConfig().EnableOpenRGBTargetServer {

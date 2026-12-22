@@ -14,7 +14,9 @@ func waitForExit() {
 	for {
 		select {
 		case <-terminateSignals:
-			controller.Stop() // Back to hardware mode
+			if err := controller.Stop(); err != nil {
+				os.Exit(1)
+			}
 			os.Exit(0)
 		}
 	}

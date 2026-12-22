@@ -15,6 +15,7 @@ import (
 	"OpenLinkHub/src/rgb"
 	"OpenLinkHub/src/stats"
 	"OpenLinkHub/src/temperatures"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -33,7 +34,6 @@ import (
 )
 
 var (
-	pwd                        = ""
 	cmdOpenEndpoint            = []byte{0x0d, 0x01}
 	cmdOpenColorEndpoint       = []byte{0x0d, 0x00}
 	cmdCloseEndpoint           = []byte{0x05, 0x01, 0x01}
@@ -199,8 +199,10 @@ type Devices struct {
 }
 
 type Device struct {
-	Debug              bool
-	dev                *hid.Device
+	Debug bool
+	*hidLifecycle
+	hidKey             string
+	configPath         string
 	Manufacturer       string                    `json:"manufacturer"`
 	Product            string                    `json:"product"`
 	Serial             string                    `json:"serial"`
@@ -213,7 +215,9 @@ type Device struct {
 	UserProfiles       map[string]*DeviceProfile `json:"userProfiles"`
 	DeviceProfile      *DeviceProfile
 	TemperatureProbes  *[]TemperatureProbe
-	activeRgb          *rgb.ActiveRGB
+	rgbRunMu           sync.Mutex
+	rgbCancel          context.CancelFunc
+	rgbDone            chan struct{}
 	ExternalHub        bool
 	RGBDeviceOnly      bool
 	Brightness         map[int]string
@@ -223,14 +227,8 @@ type Device struct {
 	GpuTemp            float32
 	Rgb                *rgb.RGB
 	rgbMutex           sync.RWMutex
-	mutex              sync.Mutex
-	autoRefreshChan    chan struct{}
-	speedRefreshChan   chan struct{}
-	timer              *time.Ticker
-	speedStop          sync.Once
 	speedProfileMu     sync.Mutex
 	internalLedDevices map[int]*LedChannel
-	Exit               bool
 	deviceLock         sync.Mutex
 	coolingMu          sync.RWMutex
 	cooling            map[int]CoolingChannel
@@ -244,51 +242,79 @@ type Device struct {
 
 // Init will initialize a new device
 func Init(vendorId, productId uint16, serial, path string) *common.Device {
-	// Set global working directory
-	pwd = config.GetConfig().ConfigPath
+	return initDevice(vendorId, productId, serial, path, func(path string) (hidTransport, error) {
+		dev, err := hid.OpenPath(path)
+		if err != nil {
+			return nil, err
+		}
+		return dev, nil
+	})
+}
 
-	// Open device, return if failure
-	dev, err := hid.Open(vendorId, productId, serial)
+func initDevice(vendorId, productId uint16, serial, path string, open func(string) (hidTransport, error)) *common.Device {
+	d := &Device{
+		hidLifecycle:       newHIDLifecycle(),
+		configPath:         config.GetConfig().ConfigPath,
+		ExternalHub:        true,
+		Path:               path,
+		Template:           "cduo.html",
+		Brightness:         map[int]string{0: "RGB Profile", 1: "33 %", 2: "66 %", 3: "100 %"},
+		RGBModes:           rgbModes,
+		internalLedDevices: make(map[int]*LedChannel, 6),
+		queue:              make(chan []byte, 10),
+	}
+	if !d.ownHID(serial) {
+		logger.Log(logger.Fields{"serial": serial}).Warn("Commander Duo HID is already owned or shutting down")
+		return nil
+	}
+	initialized := false
+	defer func() {
+		d.workers.Done()
+		if !initialized {
+			d.stopHID(true)
+		}
+	}()
+
+	if !d.acquireHID() {
+		return nil
+	}
+	dev, err := open(path)
 	if err != nil {
+		d.releaseHID()
 		logger.Log(logger.Fields{"error": err, "vendorId": vendorId, "productId": productId}).Error("Unable to open HID device")
 		return nil
 	}
-
-	// Init new struct with HID device
-	d := &Device{
-		dev:         dev,
-		ExternalHub: true,
-		Path:        path,
-		Template:    "cduo.html",
-		Brightness: map[int]string{
-			0: "RGB Profile",
-			1: "33 %",
-			2: "66 %",
-			3: "100 %",
-		},
-		RGBModes:           rgbModes,
-		internalLedDevices: make(map[int]*LedChannel, 6),
-		autoRefreshChan:    make(chan struct{}),
-		speedRefreshChan:   make(chan struct{}),
-		timer:              &time.Ticker{},
+	d.dev = dev
+	if !d.stopping.Load() {
+		d.getManufacturer()
+	}
+	if !d.stopping.Load() {
+		d.getProduct()
+	}
+	if !d.stopping.Load() {
+		d.getSerial()
+	}
+	d.releaseHID()
+	if d.Serial == "" || d.stopping.Load() {
+		return nil
 	}
 
 	// Bootstrap
-	d.getDebugMode()        // Debug mode
-	d.getManufacturer()     // Manufacturer
-	d.getProduct()          // Product
-	d.getSerial()           // Serial
-	d.loadRgb()             // Load RGB
-	d.loadDeviceProfiles()  // Load all device profiles
-	d.getDeviceFirmware()   // Firmware
-	d.setSoftwareMode()     // Activate software mode
-	d.getLedDevices()       // Get LED devices
-	d.getDevices()          // Get devices connected to a hub
-	d.setDefaults()         // Apply startup PWM after discovering the fan channels
-	d.getRgbDevices()       // Get RGB devices connected to a hub
-	d.setColorEndpoint()    // Set device color endpoint
-	d.setAutoRefresh()      // Set auto device refresh
-	d.saveDeviceProfile()   // Save profile
+	d.getDebugMode() // Debug mode
+	if !d.loadRgb() || !d.loadDeviceProfiles() || !d.getDeviceFirmware() || !d.setSoftwareMode() {
+		return nil
+	}
+	d.getLedDevices() // Get LED devices
+	if !d.getDevices() {
+		return nil
+	}
+	d.setDefaults()       // Apply startup PWM after discovering the fan channels
+	d.getRgbDevices()     // Get RGB devices connected to a hub
+	d.setColorEndpoint()  // Set device color endpoint
+	d.saveDeviceProfile() // Save profile
+	if d.DeviceProfile == nil || d.stopping.Load() {
+		return nil
+	}
 	d.getTemperatureProbe() // Devices with temperature probes
 	d.setupCommanderDuo()   // Setup device
 	if config.GetConfig().Manual {
@@ -303,6 +329,15 @@ func Init(vendorId, productId uint16, serial, path string) *common.Device {
 	d.setupClusterController() // RGB Cluster
 	d.createDevice()           // Device register
 	d.startQueueWorker()       // Queue
+	d.setAutoRefresh()         // Start refresh after bootstrap
+	d.workerMu.Lock()
+	if d.stopping.Load() {
+		d.workerMu.Unlock()
+		return nil
+	}
+	d.coolingOnline.Store(true)
+	d.workerMu.Unlock()
+	initialized = true
 
 	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Device successfully initialized")
 
@@ -337,83 +372,25 @@ func (d *Device) GetRgbProfiles() interface{} {
 	return tmp
 }
 
-// Stop will stop all device operations and switch a device back to hardware mode
+// Stop drains the workers, sends the hardware-mode command and closes the handle.
 func (d *Device) Stop() {
-	if !d.stopping.CompareAndSwap(false, true) {
-		return
-	}
-	d.coolingOnline.Store(false)
-	d.speedStop.Do(func() { close(d.speedRefreshChan) })
-	d.speedProfileMu.Lock()
-	d.Exit = true
-	d.speedProfileMu.Unlock()
-	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device...")
-	if d.activeRgb != nil {
-		d.activeRgb.Stop()
-	}
-
-	d.timer.Stop()
-	var once sync.Once
-	go func() {
-		once.Do(func() {
-			if d.autoRefreshChan != nil {
-				close(d.autoRefreshChan)
-			}
-			if d.queue != nil {
-				close(d.queue)
-			}
-		})
-	}()
-
-	d.setHardwareMode()
-	if d.dev != nil {
-		err := d.dev.Close()
-		if err != nil {
-			logger.Log(logger.Fields{"error": err}).Error("Unable to close HID device")
-		}
-	}
-	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Device stopped")
+	d.stopHID(true)
 }
 
-// StopDirty will stop device in a dirty way
+// StopDirty drains the same workers without writing to a disconnected controller.
 func (d *Device) StopDirty() uint8 {
-	if !d.stopping.CompareAndSwap(false, true) {
-		return 1
-	}
-	d.coolingOnline.Store(false)
-	d.speedStop.Do(func() { close(d.speedRefreshChan) })
-	d.speedProfileMu.Lock()
-	d.Exit = true
-	d.speedProfileMu.Unlock()
-	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Stopping device (dirty)...")
-	if d.activeRgb != nil {
-		d.activeRgb.Stop()
-	}
-
-	d.timer.Stop()
-	var once sync.Once
-	go func() {
-		once.Do(func() {
-			if d.autoRefreshChan != nil {
-				close(d.autoRefreshChan)
-			}
-			if d.queue != nil {
-				close(d.queue)
-			}
-		})
-	}()
-	logger.Log(logger.Fields{"serial": d.Serial, "product": d.Product}).Info("Device stopped")
+	d.stopHID(false)
 	return 1
 }
 
 // loadRgb will load RGB file if found, or create the default.
-func (d *Device) loadRgb() {
-	rgbDirectory := pwd + "/database/rgb/"
+func (d *Device) loadRgb() bool {
+	rgbDirectory := d.configPath + "/database/rgb/"
 	rgbFilename := rgbDirectory + d.Serial + ".json"
 
 	// Check if filename has .json extension
 	if !common.IsValidExtension(rgbFilename, ".json") {
-		return
+		return false
 	}
 
 	if !common.FileExists(rgbFilename) {
@@ -422,25 +399,27 @@ func (d *Device) loadRgb() {
 
 		if err := common.SaveJsonData(rgbFilename, profile); err != nil {
 			logger.Log(logger.Fields{"error": err, "location": rgbFilename}).Error("Unable to write rgb profile data")
-			return
+			return false
 		}
 	}
 
 	file, err := os.Open(rgbFilename)
 	if err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial, "location": rgbFilename}).Warn("Unable to load RGB")
-		return
+		return false
 	}
+	defer file.Close()
 	if err = json.NewDecoder(file).Decode(&d.Rgb); err != nil {
 		logger.Log(logger.Fields{"error": err, "serial": d.Serial, "location": rgbFilename}).Warn("Unable to decode profile")
-		return
+		return false
 	}
-	err = file.Close()
-	if err != nil {
-		logger.Log(logger.Fields{"location": rgbFilename, "serial": d.Serial}).Warn("Failed to close file handle")
+	if d.Rgb == nil || d.Rgb.Profiles == nil {
+		logger.Log(logger.Fields{"serial": d.Serial, "location": rgbFilename}).Warn("Missing Commander Duo RGB profiles")
+		return false
 	}
 
 	d.upgradeRgbProfile(rgbFilename, rgbProfileUpgrade)
+	return true
 }
 
 // upgradeRgbProfile will upgrade current rgb profile list
@@ -496,13 +475,14 @@ func (d *Device) GetDeviceTemplate() string {
 }
 
 // loadDeviceProfiles will load custom user profiles
-func (d *Device) loadDeviceProfiles() {
+func (d *Device) loadDeviceProfiles() bool {
 	profileList := make(map[string]*DeviceProfile)
-	userProfileDirectory := pwd + "/database/profiles/"
+	userProfileDirectory := d.configPath + "/database/profiles/"
 
 	files, err := os.ReadDir(userProfileDirectory)
 	if err != nil {
-		logger.Log(logger.Fields{"error": err, "location": userProfileDirectory, "serial": d.Serial}).Fatal("Unable to read content of a folder")
+		logger.Log(logger.Fields{"error": err, "location": userProfileDirectory, "serial": d.Serial}).Error("Unable to read content of a folder")
+		return false
 	}
 
 	for _, fi := range files {
@@ -542,6 +522,7 @@ func (d *Device) loadDeviceProfiles() {
 		}
 		if err = json.NewDecoder(file).Decode(pf); err != nil {
 			logger.Log(logger.Fields{"error": err, "serial": d.Serial, "location": profileLocation}).Warn("Unable to decode profile")
+			_ = file.Close()
 			continue
 		}
 		err = file.Close()
@@ -561,6 +542,7 @@ func (d *Device) loadDeviceProfiles() {
 	}
 	d.UserProfiles = profileList
 	d.getDeviceProfile()
+	return true
 }
 
 // getManufacturer will return device manufacturer
@@ -593,34 +575,25 @@ func (d *Device) getSerial() {
 }
 
 // getDeviceFirmware will return a device firmware version out as string
-func (d *Device) getDeviceFirmware() {
+func (d *Device) getDeviceFirmware() bool {
 	fw, err := d.transfer(cmdGetFirmware, nil, "getDeviceFirmware")
-	if err != nil {
-		logger.Log(logger.Fields{"error": err}).Error("Unable to write to a device")
-		return
+	if err != nil || len(fw) < 7 {
+		logger.Log(logger.Fields{"error": err, "length": len(fw)}).Error("Unable to read Commander Duo firmware")
+		return false
 	}
-	if len(fw) < 7 {
-		return
-	}
-
-	v1, v2, v3 := int(fw[3]), int(fw[4]), int(binary.LittleEndian.Uint16(fw[5:7]))
-	d.Firmware = fmt.Sprintf("%d.%d.%d", v1, v2, v3)
+	d.Firmware = fmt.Sprintf("%d.%d.%d", fw[3], fw[4], binary.LittleEndian.Uint16(fw[5:7]))
+	return true
 }
 
-// setHardwareMode will switch a device to hardware mode
-func (d *Device) setHardwareMode() {
-	_, err := d.transfer(cmdHardwareMode, nil, "cmdHardwareMode")
-	if err != nil {
-		logger.Log(logger.Fields{"error": err}).Fatal("Unable to change device mode")
-	}
-}
-
-// setSoftwareMode will switch a device to software mode
-func (d *Device) setSoftwareMode() {
+// setSoftwareMode records the need for hardware handoff even if the device
+// switches mode but the software-mode reply is lost.
+func (d *Device) setSoftwareMode() bool {
+	d.software = true
 	_, err := d.transfer(cmdSoftwareMode, nil, "setSoftwareMode")
 	if err != nil {
-		logger.Log(logger.Fields{"error": err}).Fatal("Unable to change device mode")
+		logger.Log(logger.Fields{"error": err}).Error("Unable to change Commander Duo mode")
 	}
+	return err == nil
 }
 
 // getDebugMode will set debug mode
@@ -823,10 +796,7 @@ func (d *Device) ControlDeviceRgb(value bool) {
 	d.DeviceProfile.RgbOff = value
 	d.saveDeviceProfile()
 
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 }
 
@@ -918,16 +888,26 @@ func (d *Device) setDeviceColor() {
 		return
 	}
 
-	go func(lightChannels int) {
+	d.rgbRunMu.Lock()
+	defer d.rgbRunMu.Unlock()
+	if d.rgbCancel != nil || d.stopping.Load() {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	animation := rgb.Exit()
+	if !d.startWorker(func() {
+		defer close(done)
 		startTime := time.Now()
-		d.activeRgb = rgb.Exit()
 
 		// Generate random colors
-		d.activeRgb.RGBStartColor = rgb.GenerateRandomColor(1)
-		d.activeRgb.RGBEndColor = rgb.GenerateRandomColor(1)
+		animation.RGBStartColor = rgb.GenerateRandomColor(1)
+		animation.RGBEndColor = rgb.GenerateRandomColor(1)
 		for {
 			select {
-			case <-d.activeRgb.Exit:
+			case <-ctx.Done():
+				return
+			case <-d.stopRequest:
 				return
 			default:
 				buff := make([]byte, 0)
@@ -962,9 +942,9 @@ func (d *Device) setDeviceColor() {
 						r.RGBEndColor = &profile.EndColor
 						r.RGBMiddleColor = &profile.MiddleColor
 					} else {
-						r.RGBStartColor = d.activeRgb.RGBStartColor
-						r.RGBEndColor = d.activeRgb.RGBEndColor
-						r.RGBMiddleColor = d.activeRgb.RGBMiddleColor
+						r.RGBStartColor = animation.RGBStartColor
+						r.RGBEndColor = animation.RGBEndColor
+						r.RGBMiddleColor = animation.RGBMiddleColor
 					}
 
 					if r.RGBMiddleColor == nil {
@@ -1102,7 +1082,7 @@ func (d *Device) setDeviceColor() {
 						}
 					case "colorshift":
 						{
-							r.Colorshift(&startTime, d.activeRgb)
+							r.Colorshift(&startTime, animation)
 							buff = append(buff, r.Output...)
 						}
 					case "circleshift":
@@ -1122,7 +1102,7 @@ func (d *Device) setDeviceColor() {
 						}
 					case "colorwarp":
 						{
-							r.Colorwarp(&startTime, d.activeRgb)
+							r.Colorwarp(&startTime, animation)
 							buff = append(buff, r.Output...)
 						}
 					case "nebula":
@@ -1149,10 +1129,28 @@ func (d *Device) setDeviceColor() {
 				}
 
 				d.writeColor(buff)
-				time.Sleep(20 * time.Millisecond)
+				d.waitForWorkerDelay(20 * time.Millisecond)
 			}
 		}
-	}(lightChannels)
+	}) {
+		cancel()
+		return
+	}
+	d.rgbCancel, d.rgbDone = cancel, done
+}
+
+func (d *Device) stopRGB() {
+	d.rgbRunMu.Lock()
+	defer d.rgbRunMu.Unlock()
+	if d.rgbCancel == nil {
+		return
+	}
+	d.rgbCancel()
+	select {
+	case <-d.rgbDone:
+	case <-d.stopRequest:
+	}
+	d.rgbCancel, d.rgbDone = nil, nil
 }
 
 // setupCommanderDuo will setup device RGB data
@@ -1265,7 +1263,7 @@ func (d *Device) getDeviceData() {
 
 	// Temperature
 	response = d.read(modeGetTemperatures, "getDeviceData")
-	if response == nil {
+	if len(response) < 6 {
 		return
 	}
 	amount = d.getChannelAmount(response)
@@ -1348,22 +1346,22 @@ func (d *Device) setTemperatures() {
 
 // setAutoRefresh will refresh device data
 func (d *Device) setAutoRefresh() {
-	d.timer = time.NewTicker(time.Duration(deviceRefreshInterval) * time.Millisecond)
-	go func() {
+	d.startWorker(func() {
+		ticker := time.NewTicker(time.Duration(deviceRefreshInterval) * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			select {
-			case <-d.timer.C:
+			case <-d.stopRequest:
+				return
+			case <-ticker.C:
 				if d.stopping.Load() {
 					return
 				}
 				d.setTemperatures()
 				d.getDeviceData()
-			case <-d.autoRefreshChan:
-				d.timer.Stop()
-				return
 			}
 		}
-	}()
+	})
 }
 
 // UpdateSpeedProfile will update device channel speed.
@@ -1557,7 +1555,7 @@ func (d *Device) getTemperatureProbeTemperature(channelId int) float32 {
 
 // saveRgbProfile will save rgb profile data
 func (d *Device) saveRgbProfile() {
-	rgbDirectory := pwd + "/database/rgb/"
+	rgbDirectory := d.configPath + "/database/rgb/"
 	rgbFilename := rgbDirectory + d.Serial + ".json"
 	if common.FileExists(rgbFilename) {
 		if err := common.SaveJsonData(rgbFilename, d.Rgb); err != nil {
@@ -1594,10 +1592,7 @@ func (d *Device) ProcessNewGradientColor(profileName string) (uint8, uint) {
 
 	d.Rgb.Profiles[profileName] = *pf
 	d.saveRgbProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1, uint(nextID)
 }
@@ -1628,10 +1623,7 @@ func (d *Device) ProcessDeleteGradientColor(profileName string) (uint8, uint) {
 
 	d.Rgb.Profiles[profileName] = *pf
 	d.saveRgbProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1, uint(maxKey)
 }
@@ -1676,10 +1668,7 @@ func (d *Device) UpdateRgbProfileData(profileName string, profile rgb.Profile) u
 
 	d.Rgb.Profiles[profileName] = *pf
 	d.saveRgbProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1742,10 +1731,7 @@ func (d *Device) UpdateRgbProfile(channelId int, profile string) uint8 {
 
 	d.DeviceProfile.RGBProfiles[channelId] = profile
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1787,10 +1773,7 @@ func (d *Device) UpdateRgbProfileBulk(channelIds []int, profile string) uint8 {
 	}
 
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1812,10 +1795,7 @@ func (d *Device) ProcessSetOpenRgbIntegration(enabled bool) uint8 {
 
 	d.DeviceProfile.OpenRGBIntegration = enabled
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1841,10 +1821,7 @@ func (d *Device) ProcessSetRgbCluster(enabled bool) uint8 {
 
 	d.DeviceProfile.RGBCluster = enabled
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 
 	if enabled {
@@ -1900,10 +1877,7 @@ func (d *Device) ProcessSetRgbOverride(channelId, subDeviceId int, enabled bool,
 
 	d.setRgbOverride(channelId, subDeviceId, *rgbOverride)
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1943,10 +1917,7 @@ func (d *Device) ProcessSetRgbTemperatureProfile(channelId, _ int, probeChannelI
 	d.RgbDevices[channelId].MinTemp = minTemp
 	d.RgbDevices[channelId].MaxTemp = maxTemp
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -1971,10 +1942,7 @@ func (d *Device) SetCommanderDuoOverride(channelId int, enabled bool, ledChannel
 	}
 
 	if override, ok := d.DeviceProfile.CommanderDuoOverride[channelId]; ok {
-		if d.activeRgb != nil {
-			d.activeRgb.Exit <- true
-			d.activeRgb = nil
-		}
+		d.stopRGB()
 		d.disableAllColors()
 
 		time.Sleep(100 * time.Millisecond)
@@ -1994,6 +1962,10 @@ func (d *Device) SetCommanderDuoOverride(channelId int, enabled bool, ledChannel
 // getLedDevices will get all connected LED data
 func (d *Device) getLedDevices() {
 	lc := d.read(modeGetLeds, "getLedDevices")
+	if len(lc) < ledStartIndex+8 {
+		logger.Log(logger.Fields{"length": len(lc), "serial": d.Serial}).Warn("Incomplete Commander Duo LED response")
+		return
+	}
 	ld := lc[ledStartIndex:] // Channel data starts from position 10 and 4x increments per channel
 
 	amount := 2
@@ -2109,12 +2081,15 @@ func (d *Device) getRgbDevices() {
 }
 
 // getDevices will fetch all devices connected to a hub
-func (d *Device) getDevices() int {
+func (d *Device) getDevices() bool {
 	var devices = make(map[int]*Devices)
 	var m = 0
 
 	// Fans
 	response := d.read(modeGetFans, "getDevices")
+	if len(response) < 6 {
+		return false
+	}
 	amount := d.getChannelAmount(response)
 
 	if d.Debug {
@@ -2178,7 +2153,11 @@ func (d *Device) getDevices() int {
 
 	// Temperatures
 	response = d.read(modeGetTemperatures, "getDevices")
-	amount = d.getChannelAmount(response)
+	if len(response) >= 6 {
+		amount = d.getChannelAmount(response)
+	} else {
+		amount = 0 // An unavailable optional probe reply cannot hide the fans.
+	}
 	for i, s := 0, 6; i < amount && s+3 <= len(response); i, s = i+1, s+3 {
 		label := "Set Label"
 		status := response[s]
@@ -2218,8 +2197,7 @@ func (d *Device) getDevices() int {
 			d.cooling[channelID] = CoolingChannel{ChannelID: channelID, Name: device.Name, Label: device.Label, Profile: device.Profile}
 		}
 	}
-	d.coolingOnline.Store(true)
-	return len(devices)
+	return true
 }
 
 // saveDeviceProfile will save device profile for persistent configuration
@@ -2229,7 +2207,7 @@ func (d *Device) saveDeviceProfile() {
 
 	noOverride := false
 	var defaultBrightness = uint8(100)
-	profilePath := pwd + "/database/profiles/" + d.Serial + ".json"
+	profilePath := d.configPath + "/database/profiles/" + d.Serial + ".json"
 
 	speedProfiles := make(map[int]string, len(d.Devices))
 	rgbProfiles := make(map[int]string, len(d.Devices))
@@ -2415,7 +2393,7 @@ func (d *Device) saveDeviceProfile() {
 
 	// Fix profile paths if folder database/ folder is moved
 	filename := filepath.Base(deviceProfile.Path)
-	path := fmt.Sprintf("%s/database/profiles/%s", pwd, filename)
+	path := fmt.Sprintf("%s/database/profiles/%s", d.configPath, filename)
 	if deviceProfile.Path != path {
 		logger.Log(logger.Fields{"original": deviceProfile.Path, "new": path}).Warn("Detected mismatching device profile path. Fixing paths...")
 		deviceProfile.Path = path
@@ -2438,14 +2416,14 @@ func (d *Device) setSpeed(data map[int]byte, mode uint8) bool {
 	d.recordCommand(data, nil)
 	accepted := sendSpeedPacket(data, mode, func(packet []byte) []byte {
 		return d.write(modeSetSpeed, dataTypeSetSpeed, packet, 2, "setSpeed")
-	}, func() { time.Sleep(100 * time.Millisecond) })
+	}, func() { d.waitForWorkerDelay(100 * time.Millisecond) })
 	d.recordCommand(data, &accepted)
 	return accepted
 }
 
 // updateDeviceSpeed will update device speed based on a temperature reading
 func (d *Device) updateDeviceSpeed() {
-	go func() {
+	d.startWorker(func() {
 		tmp := make(map[int]string)
 		channelSpeeds := map[int]byte{}
 		var retry bool
@@ -2466,7 +2444,7 @@ func (d *Device) updateDeviceSpeed() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-d.speedRefreshChan:
+			case <-d.stopRequest:
 				return
 			case <-ticker.C:
 				d.speedProfileMu.Lock()
@@ -2745,7 +2723,7 @@ func (d *Device) updateDeviceSpeed() {
 				ticker.Reset(time.Duration(temperaturePullingInterval) * time.Millisecond)
 			}
 		}
-	}()
+	})
 }
 
 // UpdateDeviceSpeed will update device channel speed.
@@ -2766,8 +2744,9 @@ func (d *Device) UpdateDeviceSpeed(channelId int, value uint16) uint8 {
 			}
 		}
 		channelSpeeds[device.ChannelId] = byte(value)
-		d.setSpeed(channelSpeeds, 0)
-		return 1
+		if d.setSpeed(channelSpeeds, 0) {
+			return 1
+		}
 	}
 	return 0
 }
@@ -2800,7 +2779,7 @@ func (d *Device) UpdateRGBDeviceLabel(channelId int, label string) uint8 {
 // SaveUserProfile will generate a new user profile configuration and save it to a file
 func (d *Device) SaveUserProfile(profileName string) uint8 {
 	if d.DeviceProfile != nil {
-		profilePath := pwd + "/database/profiles/" + d.Serial + "-" + profileName + ".json"
+		profilePath := d.configPath + "/database/profiles/" + d.Serial + "-" + profileName + ".json"
 
 		newProfile := d.DeviceProfile
 		newProfile.Path = profilePath
@@ -2839,10 +2818,7 @@ func (d *Device) SaveUserProfile(profileName string) uint8 {
 func (d *Device) ChangeDeviceBrightness(mode uint8) uint8 {
 	d.DeviceProfile.Brightness = mode
 	d.saveDeviceProfile()
-	if d.activeRgb != nil {
-		d.activeRgb.Exit <- true
-		d.activeRgb = nil
-	}
+	d.stopRGB()
 	d.setDeviceColor()
 	return 1
 }
@@ -2858,10 +2834,7 @@ func (d *Device) ChangeDeviceBrightnessValue(value uint8) uint8 {
 	d.saveDeviceProfile()
 
 	if d.isRgbStatic() {
-		if d.activeRgb != nil {
-			d.activeRgb.Exit <- true
-			d.activeRgb = nil
-		}
+		d.stopRGB()
 		d.setDeviceColor()
 	}
 	return 1
@@ -2878,10 +2851,7 @@ func (d *Device) SchedulerBrightness(value uint8) uint8 {
 
 	d.saveDeviceProfile()
 	if d.isRgbStatic() {
-		if d.activeRgb != nil {
-			d.activeRgb.Exit <- true
-			d.activeRgb = nil
-		}
+		d.stopRGB()
 		d.setDeviceColor()
 	}
 	return 1
@@ -2897,10 +2867,7 @@ func (d *Device) ChangeDeviceProfile(profileName string) uint8 {
 		d.DeviceProfile = currentProfile
 		d.saveDeviceProfile()
 
-		if d.activeRgb != nil {
-			d.activeRgb.Exit <- true
-			d.activeRgb = nil
-		}
+		d.stopRGB()
 
 		for _, device := range d.RgbDevices {
 			if device.LedChannels > 0 {
@@ -3019,6 +2986,9 @@ func (d *Device) read(endpoint []byte, caller string) []byte {
 
 // writeColor will write color data to the device
 func (d *Device) writeColor(data []byte) {
+	if d.stopping.Load() {
+		return
+	}
 	d.deviceLock.Lock()
 	defer d.deviceLock.Unlock()
 
@@ -3056,6 +3026,7 @@ func (d *Device) writeColorEx(data []byte, _ int) {
 	copy(copyData, data)
 
 	select {
+	case <-d.stopRequest:
 	case d.queue <- copyData:
 	default:
 	}
@@ -3108,40 +3079,26 @@ func (d *Device) clearQueue() {
 
 // startQueueWorker will initialize queue system and control packet flow towards the device
 func (d *Device) startQueueWorker() {
-	d.queue = make(chan []byte, 10)
-
-	go func() {
-		for data := range d.queue {
-			d.deviceLock.Lock()
-
-			if d.stopping.Load() {
-				d.deviceLock.Unlock()
+	d.startWorker(func() {
+		for {
+			select {
+			case <-d.stopRequest:
 				return
+			case data := <-d.queue:
+				d.writeColor(data)
+				d.waitForWorkerDelay(20 * time.Millisecond)
 			}
-
-			buffer := make([]byte, len(dataTypeSetColor)+len(data)+headerWriteSize)
-			binary.LittleEndian.PutUint16(buffer[0:2], uint16(len(data)+2))
-			copy(buffer[headerWriteSize:headerWriteSize+len(dataTypeSetColor)], dataTypeSetColor)
-			copy(buffer[headerWriteSize+len(dataTypeSetColor):], data)
-
-			chunks := common.ProcessMultiChunkPacket(buffer, maxBufferSizePerRequest)
-			for i, chunk := range chunks {
-				if i == 0 {
-					_, err := d.transfer(cmdWriteColor, chunk, "writeColor")
-					if err != nil {
-						logger.Log(logger.Fields{"error": err}).Error("Unable to write to endpoint")
-					}
-				} else {
-					_, err := d.transfer(cmdWriteColorNext, chunk, "writeColor")
-					if err != nil {
-						logger.Log(logger.Fields{"error": err}).Error("Unable to write to endpoint")
-					}
-				}
-			}
-			d.deviceLock.Unlock()
-			time.Sleep(20 * time.Millisecond)
 		}
-	}()
+	})
+}
+
+func (d *Device) waitForWorkerDelay(delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-d.stopRequest:
+	}
 }
 
 // write will perform write operation to the device
@@ -3183,49 +3140,4 @@ func (d *Device) write(endpoint, bufferType, data []byte, extra int, caller stri
 	}
 
 	return bufferR
-}
-
-// transfer will send data to a device and retrieve device output
-func (d *Device) transfer(endpoint, buffer []byte, caller string) ([]byte, error) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-
-	bufferR := make([]byte, bufferSize)
-	if d.stopping.Load() {
-		bufferW := make([]byte, bufferSizeWrite)
-		bufferW[1] = 0x08
-		endpointHeaderPosition := bufferW[headerSize : headerSize+len(endpoint)]
-		copy(endpointHeaderPosition, endpoint)
-		if len(buffer) > 0 {
-			copy(bufferW[headerSize+len(endpoint):headerSize+len(endpoint)+len(buffer)], buffer)
-		}
-
-		if _, err := d.dev.Write(bufferW); err != nil {
-			logger.Log(logger.Fields{"error": err, "serial": d.Serial, "caller": caller}).Error("Unable to write to a device")
-			return nil, err
-		}
-	} else {
-		bufferW := make([]byte, bufferSizeWrite)
-		bufferW[1] = 0x08
-		endpointHeaderPosition := bufferW[headerSize : headerSize+len(endpoint)]
-		copy(endpointHeaderPosition, endpoint)
-		if len(buffer) > 0 {
-			copy(bufferW[headerSize+len(endpoint):headerSize+len(endpoint)+len(buffer)], buffer)
-		}
-
-		if _, err := d.dev.Write(bufferW); err != nil {
-			logger.Log(logger.Fields{"error": err, "serial": d.Serial, "caller": caller}).Error("Unable to write to a device")
-			return bufferR, err
-		}
-
-		n, err := d.dev.ReadWithTimeout(bufferR, time.Second)
-		if err != nil {
-			logger.Log(logger.Fields{"error": err, "serial": d.Serial, "caller": caller}).Error("Unable to read data from device")
-			return nil, err
-		}
-		if caller == "setSpeed" {
-			return bufferR[:n], nil
-		}
-	}
-	return bufferR, nil
 }

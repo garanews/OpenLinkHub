@@ -64,12 +64,15 @@ func Start() {
 }
 
 // Stop will stop device control
-func Stop() {
-	battery.Stop()      // Desktop battery
-	uhwmon.Stop()       // HWMON integration
-	appmonitor.Stop()   // App Monitor
-	devices.Stop()      // Devices
+func Stop() error {
+	battery.Stop()    // Desktop battery
+	uhwmon.Stop()     // HWMON integration
+	appmonitor.Stop() // App Monitor
+	if err := devices.Stop(); err != nil {
+		return err
+	}
 	inputmanager.Stop() // Cleanup virtual devices
 	audio.StopAudio()   // Virtual Audio
 	media.Stop()        // Media client
+	return nil
 }
