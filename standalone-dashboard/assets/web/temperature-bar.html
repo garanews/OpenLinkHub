@@ -1,0 +1,25 @@
+{{ define "temperature-bar" }}
+{{ with .Dashboard }}
+<div id="hardware-telemetry" data-celsius="{{ .Celsius }}">
+  {{ if or .ShowCpu .ShowRam }}
+  <section class="telemetry-section" aria-labelledby="system-heading">
+    <div class="telemetry-heading"><h2 id="system-heading">CPU e memoria</h2></div>
+    <div id="system-telemetry" class="telemetry-grid"
+         {{ if .ShowCpu }}data-cpu{{ end }} {{ if .ShowRam }}data-ram{{ end }}></div>
+  </section>
+  {{ end }}
+  {{ if .ShowGpu }}
+  <section class="telemetry-section" aria-labelledby="gpu-heading">
+    <div class="telemetry-heading"><h2 id="gpu-heading">GPU</h2></div>
+    <div id="gpu-telemetry" class="telemetry-grid"></div>
+  </section>
+  {{ end }}
+  {{ if .ShowDisk }}
+  <section class="telemetry-section" aria-labelledby="storage-heading">
+    <div class="telemetry-heading"><h2 id="storage-heading">Archiviazione</h2></div>
+    <div id="storage-telemetry" class="telemetry-grid telemetry-grid-pair"></div>
+  </section>
+  {{ end }}
+</div>
+{{ end }}
+{{ end }}

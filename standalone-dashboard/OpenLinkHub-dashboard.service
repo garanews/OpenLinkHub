@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenLinkHub standalone read-only hardware dashboard
+
+[Service]
+Type=exec
+Environment=LISTEN_ADDRESS=127.0.0.1:27004
+Environment=PPA_URL=http://127.0.0.1:27003
+EnvironmentFile=-%E/openlinkhub-dashboard/dashboard.env
+ExecStart=%h/.local/lib/openlinkhub-dashboard/openlinkhub-dashboard -listen ${LISTEN_ADDRESS} -ppa-url ${PPA_URL}
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=default.target
