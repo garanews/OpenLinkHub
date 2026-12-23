@@ -7,6 +7,106 @@ Manage RGB lighting, fan speeds, system metrics, as well as keyboards, mice, and
 
 **Available in other languages:** [Portuguese (Brazil)](README-pt_BR.md)
 
+## Standalone hardware dashboard
+
+This branch adds a read-only Linux hardware dashboard that runs alongside the
+original [OpenLinkHub](https://github.com/jurkovic-nikola/OpenLinkHub) service.
+It samples local Linux telemetry and reads fan RPM and active profile names
+from the original service's devices endpoint. It never opens the Commander
+Duo HID interfaces. Fan control and profile configuration stay with the
+original OpenLinkHub service. The sidebar links to its dashboard, Commander
+Duo, Profiles and Settings pages.
+
+- Per-socket CPU temperature and utilization on multi-socket systems.
+- Multi-GPU monitoring, including headless AMD Instinct GPUs.
+- GPU edge, hotspot and memory temperatures, where exposed by the driver.
+- GPU utilization, VRAM, board power, power cap and PCIe speed and width.
+- NVMe and SATA storage temperatures, including HDDs with exposed sensors.
+- System RAM usage and Linux page cache.
+- Corsair Commander Duo fan RPM and active profiles via OpenLinkHub.
+- A compact read-only interface with automatic updates, temperature colors
+  and utilization bars. Sensors unavailable on the system show as N/D.
+
+### Multi-hardware dashboard – HP Z840
+
+![Live multi-hardware dashboard on the HP Z840](docs/images/z840-dashboard.png)
+
+Reference hardware:
+
+- HP Z840 Workstation with Ubuntu Linux
+- 2 × Intel Xeon E5-2699A v4
+- 2 × AMD Instinct MI50 32GB
+- NVIDIA NVS 310
+- 512 GB RAM
+- Corsair Commander Duo
+
+The screenshot shows telemetry from the reference workstation. PCI and storage
+identifiers are hidden. The NVIDIA NVS 310 exposes temperature on that
+system, with gaps in utilization, VRAM and power telemetry under Nouveau.
+
+### Install the standalone dashboard
+
+Use Linux with a systemd user session, Go 1.26 or later, and an existing
+OpenLinkHub service. From this branch, run the installer as your regular user:
+
+```bash
+cd standalone-dashboard
+./install.sh
+```
+
+Open [the standalone dashboard](http://127.0.0.1:27004/). By default it
+listens on loopback and reads the OpenLinkHub service at
+`http://127.0.0.1:27003`. The user unit can start at login. The installer
+builds the dashboard locally and operates on its own user unit.
+
+### Configure addresses
+
+If OpenLinkHub is bound to another interface, or to make the dashboard
+reachable on your LAN, copy the example and edit both addresses as needed:
+
+```bash
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/openlinkhub-dashboard"
+mkdir -p "$config_dir"
+cp dashboard.env.example "$config_dir/dashboard.env"
+```
+
+- `LISTEN_ADDRESS` is the dashboard bind address. An example LAN setting is
+  `0.0.0.0:27004`. The dashboard exposes read-only telemetry without
+  authentication, so expose it only to the intended network.
+- `PPA_URL` is the origin of the installed OpenLinkHub service, such as
+  `http://openlinkhub-host:27003`. Use a hostname or address reachable both
+  by the dashboard process and by your browser. The sidebar uses that same
+  origin for the management links.
+
+Then restart the dashboard user unit:
+
+```bash
+systemctl --user restart OpenLinkHub-dashboard.service
+```
+
+### Remove the standalone dashboard
+
+```bash
+cd standalone-dashboard
+./install.sh --remove
+```
+
+This removes the dashboard unit and binary. The user address configuration
+remains available for a future reinstall. The original OpenLinkHub installation
+and its fan profiles remain in place.
+
+### Credits and license
+
+The standalone dashboard builds on OpenLinkHub by Nikola Jurković and
+contributors. It reuses the project theme, icons and telemetry code under
+the repository's [GNU GPL license](LICENSE). See the
+[standalone notices](standalone-dashboard/NOTICE) for asset attribution.
+
+## Original OpenLinkHub
+
+The feature list and installation instructions below describe the original
+OpenLinkHub application that manages devices and fan profiles.
+
 ## Features
 
 - Web-based UI accessible at `http://localhost:27003`
